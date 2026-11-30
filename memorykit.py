@@ -62,6 +62,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
 import uuid
 
 DEFAULT_DB = os.environ.get("MEMORYKIT_DB", "memory.db")
@@ -72,7 +73,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "5.0.7"
+VERSION = "5.0.8"
 
 # Provenance -> (entry type, default confidence). Agent-originated content
 # is NEVER stored as fact: only user statements and tool observations earn
@@ -1515,46 +1516,68 @@ def _crash(point):
 
 
 _LOCKS = {}
+# Threads: one RLock per DB, taken before the flock, so a second thread in the
+# same process waits instead of walking through the flock this process holds.
+# The re-entry depth is per thread, so only the holding thread re-enters.
+_THREAD_LOCKS = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+_LOCK_DEPTH = threading.local()
 
 
 @contextlib.contextmanager
 def writer_lock(db_path, timeout=60.0):
-    """One writer per database across processes (flock on <db>.lock).
-    The kernel drops it when the process dies, so a crash can never leave a
-    stale lock behind. Re-entrant within a process."""
+    """One writer per database across processes (flock on <db>.lock) and
+    across threads in one process (a per-DB RLock taken before the flock).
+    The kernel drops the flock when the process dies, so a crash can never
+    leave a stale lock behind. Re-entrant within a thread."""
     key = os.path.abspath(db_path)
-    ent = _LOCKS.get(key)
-    if ent:
-        ent[1] += 1
+    depth = getattr(_LOCK_DEPTH, "d", None)
+    if depth is None:
+        depth = _LOCK_DEPTH.d = {}
+    if depth.get(key):
+        depth[key] += 1
         try:
             yield
         finally:
-            ent[1] -= 1
+            depth[key] -= 1
         return
-    try:
-        import fcntl
-    except ImportError:  # non-POSIX: fall back to SQLite's own busy handling
-        yield
-        return
-    os.makedirs(os.path.dirname(key), exist_ok=True)
-    fd = os.open(key + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
     deadline = time.time() + timeout
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except OSError:
-            if time.time() > deadline:
-                os.close(fd)
-                raise TimeoutError(f"writer lock busy for {timeout}s: {key}.lock")
-            time.sleep(0.05)
-    _LOCKS[key] = [fd, 1]
+    with _THREAD_LOCKS_GUARD:
+        tlock = _THREAD_LOCKS.setdefault(key, threading.RLock())
+    if not tlock.acquire(timeout=max(0.0, deadline - time.time())):
+        raise TimeoutError(f"writer lock busy for {timeout}s: {key} (thread)")
     try:
-        yield
+        try:
+            import fcntl
+        except ImportError:  # non-POSIX: fall back to SQLite's own busy handling
+            depth[key] = 1
+            try:
+                yield
+            finally:
+                depth.pop(key, None)
+            return
+        os.makedirs(os.path.dirname(key), exist_ok=True)
+        fd = os.open(key + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() > deadline:
+                    os.close(fd)
+                    raise TimeoutError(f"writer lock busy for {timeout}s: {key}.lock")
+                time.sleep(0.05)
+        _LOCKS[key] = [fd, 1]
+        depth[key] = 1
+        try:
+            yield
+        finally:
+            depth.pop(key, None)
+            _LOCKS.pop(key, None)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
     finally:
-        _LOCKS.pop(key, None)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        tlock.release()
 
 
 def turn_id(t):

@@ -269,6 +269,105 @@ def test_concurrent_post_turns_keep_both_receipts():
     print("tail: two concurrent post-turns keep both receipts: ok")
 
 
+_THREAD_CHILD = r"""
+import json, sys, threading, time
+sys.path.insert(0, sys.argv[1])
+import memorykit as mk
+db, nthreads, delay = sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+if delay:   # widen the race: sleep between reading tail_posts and writing it back
+    real = mk.state_get
+    def slow(db_, key, *a, **k):
+        v = real(db_, key, *a, **k)
+        if key == "tail_posts":
+            time.sleep(delay)
+        return v
+    mk.state_get = slow
+go = threading.Event()
+out, errs = {}, []
+def worker(n):
+    go.wait()
+    try:
+        out[n] = mk.post_turn(db, [{"speaker": "user", "source": "u",
+                                    "session": "t" + str(n), "turn": str(n),
+                                    "text": "threaded turn " + str(n) + " about herons"}],
+                              upkeep=False)
+    except Exception as e:
+        errs.append(repr(e))
+ts = [threading.Thread(target=worker, args=(n,)) for n in range(1, nthreads + 1)]
+for t in ts:
+    t.start()
+go.set()
+for t in ts:
+    t.join(120)
+assert not any(t.is_alive() for t in ts), "thread hung"
+assert not errs, errs
+print(json.dumps(sorted(i for v in out.values() for i in v)))
+"""
+
+
+def test_concurrent_threads_keep_both_receipts():
+    """5.0.8: writer_lock serializes threads too. Several threads in one
+    process calling post_turn on one DB each leave their receipt, with and
+    without a delay forced between the read and the write of tail_posts."""
+    n = 3
+    env = dict(BASE, MEMORYKIT_TAIL_DEPTH=str(n))  # keep all n receipts (default keeps 2)
+    for delay in ("0.6", "0"):
+        db = fresh()
+        r = subprocess.run([sys.executable, "-c", _THREAD_CHILD, HERE, db, str(n), delay],
+                           capture_output=True, text=True, env=env, timeout=180)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        assert "receipt skipped" not in r.stderr, r.stderr
+        want = json.loads(r.stdout.strip().splitlines()[-1])
+        c = sqlite3.connect(db)
+        posts = json.loads(c.execute("select value from memorykit_state "
+                                     "where key='tail_posts'").fetchone()[0])
+        c.close()
+        got = sorted(i for p in posts for i in p["ids"])
+        assert len(want) == n and rowcount(db) == n, (delay, want)
+        assert len(posts) == n and got == want, (delay, posts, want)
+    print(f"tail: {n} concurrent threads keep every receipt: ok")
+
+
+_REENTER_CHILD = r"""
+import fcntl, os, sys, threading
+sys.path.insert(0, sys.argv[1])
+import memorykit as mk
+db = sys.argv[2]
+done = []
+def nest():
+    with mk.writer_lock(db, timeout=5):
+        with mk.writer_lock(db, timeout=5):
+            with mk.writer_lock(db, timeout=5):
+                done.append(1)
+t = threading.Thread(target=nest)
+t.start()
+t.join(20)
+assert not t.is_alive(), "nested writer_lock deadlocked"
+assert done == [1], done
+# released afterwards: a fresh descriptor can take the flock, and another
+# thread can take writer_lock
+fd = os.open(os.path.abspath(db) + ".lock", os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+fcntl.flock(fd, fcntl.LOCK_UN)
+os.close(fd)
+t2 = threading.Thread(target=nest)
+t2.start()
+t2.join(20)
+assert not t2.is_alive() and done == [1, 1], done
+print("ok")
+"""
+
+
+def test_writer_lock_reentrant_same_thread():
+    """5.0.8: the same thread nesting writer_lock re-enters without
+    deadlocking, and the lock is fully released afterwards."""
+    db = fresh()
+    r = subprocess.run([sys.executable, "-c", _REENTER_CHILD, HERE, db],
+                       capture_output=True, text=True, env=BASE, timeout=60)
+    assert r.returncode == 0 and r.stdout.strip() == "ok", (r.stdout, r.stderr)
+    print("tail: writer_lock re-entrant within a thread, released after: ok")
+
+
 if __name__ == "__main__":
     test_clean_two_turns()
     test_row_deleted_recorded_once()
@@ -278,4 +377,6 @@ if __name__ == "__main__":
     test_env_disables()
     test_gap_and_reindex()
     test_concurrent_post_turns_keep_both_receipts()
-    print("all tail tests passed (8)")
+    test_concurrent_threads_keep_both_receipts()
+    test_writer_lock_reentrant_same_thread()
+    print("all tail tests passed (10)")

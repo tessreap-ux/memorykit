@@ -43,6 +43,8 @@ never sent "end of day", the work never ran. v5 removes that dependency.
   duplicates.
 * **One writer at a time, no stale locks.** Writes take a kernel `flock` on
   `<db>.lock`, which the OS releases if the process dies.
+  `writer_lock` covers both threads and processes: threads in one process
+  queue on a per-DB lock before the flock.
 * **Nothing waits for a session to end.** A raw turn settles after 8 newer
   turns or 6 hours, whichever comes first. `end-session` still exists; it is
   only a hint.
