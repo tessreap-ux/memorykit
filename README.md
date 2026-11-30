@@ -88,8 +88,18 @@ and a batch adapter that turns a chat-log export (JSON lines of
 
 | Hook | When | Input | Output | Guarantees |
 |---|---|---|---|---|
-| `pre_turn` | before the agent answers | query, token budget, optional preferred speaker | terse lines, one per memory, ≤ budget | read-mostly; repairs any interrupted write first |
-| `post_turn` | after the agent answers | list of turns: `speaker` (user/agent/tool), `text`, optional `source`, `session`, `turn`, `provenance`, `salience`, `supersedes`, `supersession_key`, `protected` | stored ids | journaled + fsynced first; idempotent; one bounded upkeep step |
+| `pre_turn` | before the agent answers | query, token budget, optional preferred speaker | terse lines, one per memory, ≤ budget | read-mostly; repairs any interrupted write first; checks the previous turn's tail (records, never repairs) |
+| `post_turn` | after the agent answers | list of turns: `speaker` (user/agent/tool), `text`, optional `source`, `session`, `turn`, `provenance`, `salience`, `supersedes`, `supersession_key`, `protected` | stored ids | journaled + fsynced first; idempotent; one bounded upkeep step (bigger, capped, when a backlog built up); leaves a receipt for the next tail check |
+
+**The tail check (5.0.6).** No daily rechecks: each pre-turn checks the last
+two post-turns' receipts. Are their rows still in the DB and their lines still
+in the log? Did a turn start and never finish? (Optionally: did
+`MEMORYKIT_EXPECTED_INTERVAL` seconds pass?) A finding is logged once
+(`tail_miss` / `tail_drift`), shown in `health` under `notes`, and kept until
+`tail --ack`. Nothing is repaired or re-written. `MEMORYKIT_TAIL_CHECK=0` turns
+it off. Call pre-turn once per turn (`--no-tail` for extra recall calls), and
+call post-turn even when a turn has nothing to store, so the turn counts as
+finished. Details: DESIGN.md, "The next-turn tail check".
 
 Provenance is enforced, not advisory: an agent cannot store its own words as
 `user-said` or `tool-observed`.
@@ -109,8 +119,9 @@ running it twice is harmless. Then delete any cron or end-of-day call to
 
 | Command | What it does |
 |---|---|
-| `pre-turn` | Start-of-turn recall within `--budget` tokens; `--prefer-source NAME` reserves two slots for that speaker. |
+| `pre-turn` | Start-of-turn tail check, then recall within `--budget` tokens; `--prefer-source NAME` reserves two slots for that speaker; `--no-tail` skips the tail check. |
 | `post-turn` | End-of-turn store. `--jsonl` reads a batch on stdin; or `--speaker/--text`. `--no-upkeep` skips the upkeep slice. |
+| `tail` | The tail check's last run and unacknowledged findings. `--ack` clears them (logged). |
 | `upgrade` | In-place migration from any 4.x database (backs up first). |
 | `upkeep` | Run N upkeep slices now. Never required. |
 | `init`, `capture`, `search`, `get` | The lower-level primitives the hooks are built on. |

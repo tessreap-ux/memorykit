@@ -30,3 +30,19 @@ the database. The markdown log in `memory-log/` is unchanged by the upgrade.
     memorykit --db <your memory.db> repair --dedupe-log --apply    # backs up memory-log/ first
 
 Only exact copies of a row that still exists are removed. Anything else stays and is named.
+
+## 5.0.5
+
+Replace `memorykit.py`; no migration. `repair --dedupe-log` now also compares the visible half of each log line with its record, so a line someone edited by hand is kept and named (`visible line differs from the record (hand edit?)`) instead of being removed as a copy. 5.0.4 added `repair --dedupe-log` itself, named skipped duplicates in `reindex`, and the opt-in pre-turn repair (`MEMORYKIT_REPAIR_EVERY`, default 0 = never; or `pre-turn --repair`), which logs a `repair_run` record naming every id it touched. Nothing changes until you use them.
+
+## 5.0.6
+
+1. Replace `memorykit.py` (and `adapters/` if you use the chatlog adapter).
+2. Run `memorykit --db <your memory.db> upgrade`. On an existing v5 store it backs nothing up and moves no data. It only sets the tail check's baseline at your newest row (`tail check: baseline set at the newest row`). If you skip this step, the first pre-turn sets the baseline instead.
+3. Check that your host calls post-turn on **every** turn, including turns with nothing to store (send an empty batch), and pre-turn **once** per turn. Use `pre-turn --no-tail` for any extra recall call inside a turn. Otherwise the tail check records `unfinished_turn` notes.
+4. `health` may now show a `notes` field. Notes never change the exit code. To see tail findings, run `memorykit --db <db> tail`; to clear them after a look, run `tail --ack`. The tail check never repairs anything. If it finds a missing row or log line, `repair --drift` (dry run first) is still the tool for that.
+5. If a backlog has built up (`settled turns piling up`), upkeep now works it down a bigger slice per turn (up to 16) and logs `reconcile` records. Nothing else is needed; `MEMORYKIT_UPKEEP_CATCHUP=0` restores the old fixed slice of 2.
+
+Switches: `MEMORYKIT_TAIL_CHECK=0` (off), `MEMORYKIT_TAIL_DEPTH` (receipts checked, default 2), `MEMORYKIT_EXPECTED_INTERVAL` (seconds, default 0 = off), `MEMORYKIT_UPKEEP_CATCHUP` (default 16).
+
+To roll back to 5.0.5: put its `memorykit.py` back. The tail and reconcile records stay in the log, and 5.0.5 `reindex` passes over them; the state keys (`tail_*`) are ignored.
