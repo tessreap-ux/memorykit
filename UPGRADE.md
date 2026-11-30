@@ -46,3 +46,7 @@ Replace `memorykit.py`; no migration. `repair --dedupe-log` now also compares th
 Switches: `MEMORYKIT_TAIL_CHECK=0` (off), `MEMORYKIT_TAIL_DEPTH` (receipts checked, default 2), `MEMORYKIT_EXPECTED_INTERVAL` (seconds, default 0 = off), `MEMORYKIT_UPKEEP_CATCHUP` (default 16).
 
 To roll back to 5.0.5: put its `memorykit.py` back. The tail and reconcile records stay in the log, and 5.0.5 `reindex` passes over them; the state keys (`tail_*`) are ignored.
+
+## 5.0.6 -> 5.0.7
+
+Replace `memorykit.py`; no migration. If a script reads `tail --ack` output, `"acked"` is now the list of cleared findings (was a count) and `"unacked"` is `[]`.

@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.0.7
+
+Two fixes found by an outside audit of 5.0.6. Nothing else changed.
+
+- The post-turn tail receipt is now written under the writer lock (the same re-entrant per-DB flock post-turn's other writes use), as one read-modify-write of `tail_posts`. Before, two post-turns running at once could each read the receipt list and the second write would drop the first turn's receipt.
+- `tail --ack` now reports what it just cleared as `"acked": [...]` (the findings, not a count) and returns `"unacked": []`. Before, it printed the cleared findings under `"unacked"` in the same response.
+- Tests: test_tail_check.py gains a concurrent post-turn case (two processes on one DB, with and without a forced delay between reading and writing the receipt list; both receipts must be present), and the ack case now checks the new output (8 cases).
+
 ## 5.0.6
 
 ### Next-turn tail check

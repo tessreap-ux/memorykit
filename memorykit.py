@@ -72,7 +72,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "5.0.6"
+VERSION = "5.0.7"
 
 # Provenance -> (entry type, default confidence). Agent-originated content
 # is NEVER stored as fact: only user statements and tool observations earn
@@ -2044,28 +2044,36 @@ def _tail_record_post(db_path, ids):
     if not TAIL_CHECK:
         return
     try:
-        db = connect(db_path)
-        try:
-            have = {}
-            for i in range(0, len(ids), 500):
-                chunk = ids[i:i + 500]
-                q = ",".join("?" * len(chunk))
-                for r in db.execute(f"SELECT id, learned_at FROM memory_item "
-                                    f"WHERE id IN ({q})", chunk):
-                    have[r[0]] = r[1]
-            kept = [i for i in dict.fromkeys(ids) if i in have]
-            log = {}
-            for i in kept:
-                f, off = _LOG_POS.get(i, (f"{(have[i] or '')[:10]}.md", None))
-                log[i] = [f, off]
-            posts = state_get(db, "tail_posts", []) or []
-            posts.append({"kind": "post", "at": now_iso(), "ids": kept, "log": log})
-            state_set(db, "tail_posts", posts[-max(1, TAIL_DEPTH):])
-            db.commit()
-        finally:
-            db.close()
+        # Read-modify-write of tail_posts under the writer lock, so two
+        # concurrent post-turns can't drop each other's receipt. The lock is
+        # re-entrant, so a caller that already holds it just reuses it.
+        with writer_lock(db_path):
+            _tail_record_post_locked(db_path, ids)
     except Exception as e:  # the receipt must never cost the turn its store
         print(f"memorykit: tail receipt skipped: {e}", file=sys.stderr)
+
+
+def _tail_record_post_locked(db_path, ids):
+    db = connect(db_path)
+    try:
+        have = {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            q = ",".join("?" * len(chunk))
+            for r in db.execute(f"SELECT id, learned_at FROM memory_item "
+                                f"WHERE id IN ({q})", chunk):
+                have[r[0]] = r[1]
+        kept = [i for i in dict.fromkeys(ids) if i in have]
+        log = {}
+        for i in kept:
+            f, off = _LOG_POS.get(i, (f"{(have[i] or '')[:10]}.md", None))
+            log[i] = [f, off]
+        posts = state_get(db, "tail_posts", []) or []
+        posts.append({"kind": "post", "at": now_iso(), "ids": kept, "log": log})
+        state_set(db, "tail_posts", posts[-max(1, TAIL_DEPTH):])
+        db.commit()
+    finally:
+        db.close()
 
 
 def tail_check(db_path, now=None):
@@ -2190,7 +2198,8 @@ def cmd_tail(args):
         db.commit()
         log_md(args.db, {"op": "tail_ack", "at": now_iso(), "count": len(unacked)},
                f"tail check: acknowledged {len(unacked)} finding(s)")
-        out["acked"] = len(unacked)
+        out["acked"] = unacked   # what this call just cleared
+        out["unacked"] = []
     db.close()
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
