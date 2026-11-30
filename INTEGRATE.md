@@ -44,6 +44,13 @@ these two points. There is no third hook and no nightly job.
    `"provenance":"agent-inferred"`. Third-party pasted text: `"quote":"...","quote_source":"NAME"`.
    Python: `memorykit.pre_turn(db, q, budget)` / `memorykit.post_turn(db, turns)`.
 
+Since 5.0.6 pre-turn also checks the previous turn's tail (its rows and log
+lines are still there, no turn was left unfinished) and records what it finds;
+it never repairs. Call pre-turn once per turn (`--no-tail` for extra recall
+calls) and post-turn on every turn, an empty batch included, or the next
+pre-turn notes the turn as unfinished. `memorykit tail` shows findings;
+`tail --ack` clears them. `MEMORYKIT_TAIL_CHECK=0` turns it off.
+
 `end-session` still exists as an optional hint; nothing depends on it.
 
 Corrections: capture the new fact with `--supersedes <old-id>` (or a shared

@@ -52,8 +52,11 @@ if not sys.stdin.isatty():
             if w and w != t.strip() and len(w) >= 8:
                 turns.append({**base, "turn": base["turn"] + ":own", "text": stamp + w})
         turns.append({**base, "text": stamp + t})
-if turns:
+if turns or a.query.strip():
+    # 5.0.6: a turn with nothing new still closes the previous turn, so the
+    # next pre-turn's tail check does not read it as unfinished.
     ids = mk.post_turn(a.db, turns)
-    print(f"stored {len(ids)}")
+    if turns:
+        print(f"stored {len(ids)}")
 if a.query.strip():
     print(mk.pre_turn(a.db, a.query, a.budget, prefer_source=a.user_source) or "(no matches)")

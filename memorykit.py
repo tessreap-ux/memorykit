@@ -72,7 +72,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "5.0.5"
+VERSION = "5.0.6"
 
 # Provenance -> (entry type, default confidence). Agent-originated content
 # is NEVER stored as fact: only user statements and tool observations earn
@@ -186,6 +186,9 @@ def log_md(db_path, record, display):
     with open(path, "a", encoding="utf-8") as fh:
         if new:
             fh.write(f"# memorykit log {day}\n\n")
+        if record.get("id") and record.get("op") in ("capture", "distill"):
+            fh.flush()
+            _LOG_POS[record["id"]] = (f"{day}.md", os.path.getsize(path))
         fh.write(f"- {one_line} <!-- mk:{json.dumps(record, ensure_ascii=False)} -->\n")
 
 
@@ -313,6 +316,8 @@ def init_db(db_path):
     db = connect(db_path)
     db.executescript(SCHEMA)
     migrate(db)
+    if TAIL_CHECK:
+        _tail_set_baseline(db)
     db.commit()
     db.close()
     print(f"initialized {db_path}")
@@ -1492,6 +1497,11 @@ def is_settled(db, t):
 
 SETTLE_HOURS = float(os.environ.get("MEMORYKIT_SETTLE_HOURS", "6"))
 UPKEEP_DISTILL = int(os.environ.get("MEMORYKIT_UPKEEP_DISTILL", "2"))
+# Backlog reconciler: when settled turns pile up past the health threshold
+# (a skipped hook, an offline stretch, a batch of turns landing at once),
+# upkeep takes a bigger slice per call, up to this cap, until it is back
+# under the threshold. 0 turns the catch-up off.
+UPKEEP_CATCHUP = int(os.environ.get("MEMORYKIT_UPKEEP_CATCHUP", "16"))
 UPKEEP_GC_ROWS = int(os.environ.get("MEMORYKIT_UPKEEP_GC_ROWS", "25"))
 UPKEEP_DEDUP_ROWS = int(os.environ.get("MEMORYKIT_UPKEEP_DEDUP_ROWS", "8"))
 JOURNAL_COMPACT_BYTES = int(os.environ.get("MEMORYKIT_JOURNAL_COMPACT", "65536"))
@@ -1817,7 +1827,49 @@ def _upkeep_locked(db_path, distill=None):
     return res
 
 
+def _settled_estimate(db_path):
+    """Cheap SQL count of settled raw turns that sleep would look at:
+    live, above the salience floor, older than the working window or the
+    settle age. An upper bound on the health backlog (it does not
+    subtract reuse), good enough to size a slice."""
+    db = connect(db_path)
+    try:
+        stamps = [r[0] for r in db.execute(
+            "SELECT learned_at FROM memory_item WHERE project != ? "
+            "ORDER BY learned_at DESC LIMIT ?",
+            (SEMANTIC_PROJECT, SETTLE_TURNS)).fetchall()]
+        if len(stamps) < SETTLE_TURNS:
+            return 0
+        aged = (datetime.datetime.now(datetime.timezone.utc)
+                - datetime.timedelta(hours=SETTLE_HOURS)).isoformat()
+        floor = stamps[-1]
+        return db.execute(
+            "SELECT COUNT(*) FROM memory_item WHERE project != ? AND "
+            "status != 'rejected' AND superseded_by IS NULL AND salience >= ? "
+            "AND (learned_at < ? OR learned_at < ?)",
+            (SEMANTIC_PROJECT, SLEEP_MIN_SALIENCE, floor, aged)).fetchone()[0]
+    finally:
+        db.close()
+
+
+def _catchup_limit(db_path):
+    """Slice size for this upkeep call: the normal UPKEEP_DISTILL, or, when
+    the backlog is past the health threshold, enough to work it down, capped
+    at UPKEEP_CATCHUP. Returns (limit, estimate)."""
+    base = UPKEEP_DISTILL
+    if UPKEEP_CATCHUP <= base:
+        return base, None
+    est = _settled_estimate(db_path)
+    over = est - SETTLE_TURNS * 4
+    if over <= 0:
+        return base, est
+    return min(UPKEEP_CATCHUP, max(base, over + base)), est
+
+
 def _distill_step(db_path, limit=None):
+    est = None
+    if not limit:
+        limit, est = _catchup_limit(db_path)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         cmd_sleep(argparse.Namespace(
@@ -1826,20 +1878,33 @@ def _distill_step(db_path, limit=None):
             no_sweep=True, settled_only=True, quiet_lock=True,
             limit=limit or UPKEEP_DISTILL))
     m = re.search(r"distilled (\d+)", out.getvalue())
-    return int(m.group(1)) if m else 0
+    n = int(m.group(1)) if m else 0
+    if limit > UPKEEP_DISTILL and n:
+        # Catch-up ran: say so in the log, which replay ignores, and on stderr.
+        log_md(db_path, {"op": "reconcile", "at": now_iso(),
+                         "what": "settled_backlog", "estimate": est,
+                         "slice": limit, "distilled": n},
+               f"reconcile: backlog about {est}, distilled {n} (slice {limit})")
+        print(f"memorykit: backlog catch-up distilled {n} "
+              f"(backlog about {est}, slice {limit})", file=sys.stderr)
+    return n
 
 
 # ------------------------------------------------- v5: the two-hook contract
 
 def pre_turn(db_path, query, budget=250, prefer_source="", limit=6,
-             chars=220, repair=False):
-    """Start of turn. Repairs any interrupted write, then returns the hits
+             chars=220, repair=False, tail=True):
+    """Start of turn. Repairs any interrupted write, checks the previous
+    turn's tail (5.0.6; tail=False for extra recall calls inside one turn),
+    then returns the hits
     for `query` as terse lines within ~`budget` tokens. With prefer_source,
     up to two slots (and ~40% of the budget) go to that speaker first."""
     if not os.path.exists(db_path):
         init_db_quiet(db_path)
     replay_journal(db_path)
     _maybe_repair(db_path, force=repair)
+    if tail:
+        tail_check(db_path)  # the previous turn's tail: record, never repair
     if not (query or "").strip():
         return ""
     with writer_lock(db_path):  # search bumps access stats: one writer at a time
@@ -1899,6 +1964,238 @@ def _maybe_repair(db_path, force=False, trigger="pre-turn"):
         return None
 
 
+# ------------------------------------------------- 5.0.6: the next-turn tail
+#
+# No daily rechecks: every check rides the next turn. post-turn leaves a small
+# receipt (the ids it stored and where their log lines went); the next
+# pre-turn checks the last TAIL_DEPTH receipts: are those rows still in the
+# DB, are their lines still in the markdown log, did a turn start and never
+# finish, did the expected interval pass. Cost is O(rows of the last turns).
+# It only records. It never repairs, deletes, or re-writes a row; a finding is
+# logged once (tail_miss / tail_drift), kept in state until `tail --ack`, and
+# shown by `health` as a note (not a failure).
+
+TAIL_CHECK = os.environ.get("MEMORYKIT_TAIL_CHECK", "1") != "0"
+TAIL_DEPTH = int(os.environ.get("MEMORYKIT_TAIL_DEPTH", "2"))
+EXPECTED_INTERVAL = float(os.environ.get("MEMORYKIT_EXPECTED_INTERVAL", "0") or 0)
+_TAIL_SEEN_MAX = 300
+_TAIL_UNACKED_MAX = 100
+_LOG_POS = {}  # id -> (file, byte offset) of the log line this process wrote
+
+
+def _tail_set_baseline(db, force=False):
+    """The receipt a fresh or upgraded store starts from: its newest row.
+    Kept only when there is no tail state yet (unless force)."""
+    if not force and state_get(db, "tail_posts", None) is not None:
+        return False
+    r = db.execute("SELECT id, learned_at FROM memory_item "
+                   "ORDER BY rowid DESC LIMIT 1").fetchone()
+    entry = {"kind": "init", "at": now_iso(), "ids": [], "log": {}}
+    if r:
+        entry["ids"] = [r[0]]
+        # Check its log line next turn only if it is there now: older drift
+        # is health's to report, not the tail's.
+        f = f"{(r[1] or '')[:10]}.md"
+        if _log_find(db_path_of(db), r[0], f, None):
+            entry["log"] = {r[0]: [f, None]}
+    state_set(db, "tail_posts", [entry])
+    return True
+
+
+def db_path_of(db):
+    for _seq, name, path in db.execute("PRAGMA database_list"):
+        if name == "main":
+            return path
+    return ""
+
+
+def _log_find(db_path, eid, fname, off):
+    """Is the capture/distill line for eid in log file fname? Tries the byte
+    offset it was written at first (O(1)); falls back to that one file."""
+    path = os.path.join(md_dir_for(db_path), fname)
+    if not os.path.exists(path):
+        return False
+
+    def ok(line):
+        m = MK_RE.search(line)
+        if not m:
+            return False
+        try:
+            rec = json.loads(m.group(1))
+        except ValueError:
+            return False
+        return rec.get("id") == eid and rec.get("op") in ("capture", "distill")
+
+    if off is not None:
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(off)
+                if ok(fh.readline().decode("utf-8", "replace")):
+                    return True
+        except OSError:
+            return False
+    needle = f'"id": "{eid}"'
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return any(needle in ln and ok(ln) for ln in fh)
+
+
+def _tail_record_post(db_path, ids):
+    """End of post-turn: a receipt of the rows this turn left in the DB."""
+    if not TAIL_CHECK:
+        return
+    try:
+        db = connect(db_path)
+        try:
+            have = {}
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                q = ",".join("?" * len(chunk))
+                for r in db.execute(f"SELECT id, learned_at FROM memory_item "
+                                    f"WHERE id IN ({q})", chunk):
+                    have[r[0]] = r[1]
+            kept = [i for i in dict.fromkeys(ids) if i in have]
+            log = {}
+            for i in kept:
+                f, off = _LOG_POS.get(i, (f"{(have[i] or '')[:10]}.md", None))
+                log[i] = [f, off]
+            posts = state_get(db, "tail_posts", []) or []
+            posts.append({"kind": "post", "at": now_iso(), "ids": kept, "log": log})
+            state_set(db, "tail_posts", posts[-max(1, TAIL_DEPTH):])
+            db.commit()
+        finally:
+            db.close()
+    except Exception as e:  # the receipt must never cost the turn its store
+        print(f"memorykit: tail receipt skipped: {e}", file=sys.stderr)
+
+
+def tail_check(db_path, now=None):
+    """Start of pre-turn: check the previous turn(s). Returns the list of new
+    findings (already logged and kept in state). Never raises."""
+    if not TAIL_CHECK:
+        return []
+    try:
+        with writer_lock(db_path, timeout=5.0):
+            return _tail_check_locked(db_path, now or now_iso())
+    except TimeoutError:
+        return []  # another writer is busy; the next turn checks
+    except Exception as e:
+        print(f"memorykit: tail check skipped: {e}", file=sys.stderr)
+        return []
+
+
+def _tail_check_locked(db_path, at):
+    db = connect(db_path)
+    try:
+        posts = state_get(db, "tail_posts", None)
+        last_pre = state_get(db, "tail_last_pre", None)
+        seen = state_get(db, "tail_seen", []) or []
+        seen_set = set(seen)
+        if posts is None:  # a store from before 5.0.6: start the tail here
+            _tail_set_baseline(db, force=True)
+            state_set(db, "tail_last_pre", {"at": at})
+            db.commit()
+            return []
+        new = []
+
+        def add(key, finding):
+            if key in seen_set:
+                return
+            seen_set.add(key)
+            seen.append(key)
+            new.append(finding)
+
+        # 1. Did the last turns' writes land, and are they still there?
+        want = [i for p in posts for i in p.get("ids", [])]
+        have = set()
+        for i in range(0, len(want), 500):
+            chunk = want[i:i + 500]
+            q = ",".join("?" * len(chunk))
+            have |= {r[0] for r in db.execute(
+                f"SELECT id FROM memory_item WHERE id IN ({q})", chunk)}
+        for p in posts:
+            for eid in p.get("ids", []):
+                if eid not in have:
+                    add(f"row:{p['at']}:{eid}", {"kind": "tail_miss", "what": "row",
+                                                 "id": eid, "turn_at": p["at"]})
+                    continue
+                loc = (p.get("log") or {}).get(eid)
+                if loc and not _log_find(db_path, eid, loc[0], loc[1]):
+                    add(f"log:{p['at']}:{eid}", {"kind": "tail_miss", "what": "log_line",
+                                                 "id": eid, "turn_at": p["at"],
+                                                 "file": loc[0]})
+        # 2. Gaps: a turn that started and never finished; a long silence.
+        last_post_at = posts[-1]["at"] if posts else ""
+        if last_pre and last_pre.get("at", "") > last_post_at:
+            add(f"unfinished:{last_post_at}",
+                {"kind": "tail_drift", "what": "unfinished_turn",
+                 "pre_at": last_pre["at"], "last_post_at": last_post_at})
+        if EXPECTED_INTERVAL > 0:
+            ref = (last_pre or {}).get("at") or last_post_at
+            if ref:
+                try:
+                    gap = (datetime.datetime.fromisoformat(at)
+                           - datetime.datetime.fromisoformat(ref)).total_seconds()
+                except ValueError:
+                    gap = 0
+                if gap > EXPECTED_INTERVAL:
+                    add(f"gap:{ref}", {"kind": "tail_drift", "what": "gap",
+                                       "since": ref, "gap_s": int(gap),
+                                       "expected_s": int(EXPECTED_INTERVAL)})
+        for f in new:
+            f["at"] = at
+        if new:
+            unacked = state_get(db, "tail_unacked", []) or []
+            unacked.extend(new)
+            state_set(db, "tail_unacked", unacked[-_TAIL_UNACKED_MAX:])
+        state_set(db, "tail_seen", seen[-_TAIL_SEEN_MAX:])
+        state_set(db, "tail_last_pre", {"at": at})
+        state_set(db, "tail_last", {"at": at, "checked_turns": len(posts),
+                                    "checked_rows": len(want), "new": len(new)})
+        db.commit()
+    finally:
+        db.close()
+    miss = [f for f in new if f["kind"] == "tail_miss"]
+    drift = [f for f in new if f["kind"] == "tail_drift"]
+    if miss:
+        rows = [f["id"] for f in miss if f["what"] == "row"]
+        lines = [f["id"] for f in miss if f["what"] == "log_line"]
+        log_md(db_path, {"op": "tail_miss", "at": at, "rows_missing": rows,
+                         "log_lines_missing": lines, "findings": miss},
+               f"tail check: {len(rows)} row(s) and {len(lines)} log line(s) from the "
+               f"last turn are missing: " + " ".join(short(i) for i in rows + lines))
+    if drift:
+        what = ", ".join(sorted({f["what"] for f in drift}))
+        log_md(db_path, {"op": "tail_drift", "at": at, "findings": drift},
+               f"tail check: {what}")
+    if new:
+        print("memorykit: tail check recorded " + ", ".join(
+            f"{f['what']}" + (f" {short(f['id'])}" if f.get("id") else "")
+            for f in new) + " (nothing repaired; `tail --ack` after a look)",
+            file=sys.stderr)
+    return new
+
+
+def cmd_tail(args):
+    """Show the tail check's state and unacknowledged findings; --ack clears
+    them (logged as a tail_ack record)."""
+    db = connect(args.db)
+    unacked = state_get(db, "tail_unacked", []) or []
+    out = {"enabled": TAIL_CHECK, "last": state_get(db, "tail_last", {}),
+           "turns_watched": [{"kind": p.get("kind"), "at": p.get("at"),
+                              "rows": len(p.get("ids", []))}
+                             for p in state_get(db, "tail_posts", []) or []],
+           "unacked": unacked}
+    if args.ack and unacked:
+        state_set(db, "tail_unacked", [])
+        db.commit()
+        log_md(args.db, {"op": "tail_ack", "at": now_iso(), "count": len(unacked)},
+               f"tail check: acknowledged {len(unacked)} finding(s)")
+        out["acked"] = len(unacked)
+    db.close()
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _pre_turn_search(db_path, query, budget, prefer_source, limit, chars):
     db = connect(db_path)
     lines, ids = [], []
@@ -1936,6 +2233,7 @@ def post_turn(db_path, turns, upkeep=True):
     replay_journal(db_path)
     if upkeep and AUTO:
         upkeep_step(db_path)
+    _tail_record_post(db_path, ids)
     return ids
 
 
@@ -1946,7 +2244,8 @@ def init_db_quiet(db_path):
 
 def cmd_pre_turn(args):
     out = pre_turn(args.db, args.query, args.budget, args.prefer_source,
-                   args.limit, args.chars, repair=args.repair)
+                   args.limit, args.chars, repair=args.repair,
+                   tail=not getattr(args, "no_tail", False))
     print(out or ("(no matches)" if args.query.strip() else ""))
     return 0
 
@@ -2019,6 +2318,8 @@ def cmd_upgrade(args):
     migrate(db)
     mode = db.execute("PRAGMA journal_mode").fetchone()[0]
     state_set(db, "schema_version", 5)
+    if TAIL_CHECK and _tail_set_baseline(db):
+        print("tail check: baseline set at the newest row")
     if before != 5:
         state_set(db, "upgraded", {"from": before or "4.x", "at": now_iso()})
     n = db.execute("SELECT COUNT(*) FROM memory_item").fetchone()[0]
@@ -2115,6 +2416,9 @@ def cmd_health(args):
         "lock": state,
         "lock_info": info,
         "auto": AUTO,
+        "tail_check": TAIL_CHECK,
+        "tail_last": state_get(db, "tail_last", {}),
+        "tail_unacked": state_get(db, "tail_unacked", []) or [],
     }
     db.close()
     problems = []
@@ -2123,7 +2427,8 @@ def cmd_health(args):
     if state == "held" and info.get("age_s", 0) > LOCK_TIMEOUT / 2:
         problems.append("lock held a long time")
     if backlog > SETTLE_TURNS * 4:
-        problems.append("settled turns piling up: is post-turn being called?")
+        problems.append("settled turns piling up: upkeep catches up a slice per "
+                        "turn; if this stays, post-turn is not being called")
     if report["journal_pending"]:
         problems.append("journaled turns not applied: the next pre/post-turn finishes them")
     if reuse:
@@ -2135,7 +2440,17 @@ def cmd_health(args):
     if bad_lines:
         problems.append("unparseable log lines (see unparseable_log_lines)")
     report["problems"] = problems
+    # Notes are worth a look but never fail health (exit code unchanged).
+    notes = []
+    tu = report["tail_unacked"]
+    if tu:
+        kinds = ", ".join(sorted({f.get("what", "?") for f in tu}))
+        notes.append(f"tail check: {len(tu)} unacknowledged finding(s) since "
+                     f"{tu[0].get('at', '?')[:19]} ({kinds}); nothing was repaired. "
+                     "Look with `tail`, then `tail --ack`")
+    report["notes"] = notes
     if not getattr(args, "pretty", False):
+        report["tail_unacked"] = tu[-10:]
         report = {k: v for k, v in report.items() if v not in (0, {}, [], None)
                   or k in ("problems", "lock")}
     print(json.dumps(report, ensure_ascii=False,
@@ -3204,7 +3519,13 @@ def main():
     p.add_argument("--chars", type=int, default=220)
     p.add_argument("--repair", action="store_true",
                    help="run a drift repair this turn (else every MEMORYKIT_REPAIR_EVERY turns; 0 = never)")
+    p.add_argument("--no-tail", action="store_true",
+                   help="skip the previous-turn tail check (for extra recall calls inside one turn)")
     p.set_defaults(fn=cmd_pre_turn)
+
+    p = sub.add_parser("tail", help="next-turn tail check: state and unacknowledged findings")
+    p.add_argument("--ack", action="store_true", help="acknowledge (clear) the findings; logged")
+    p.set_defaults(fn=cmd_tail)
 
     p = sub.add_parser("post-turn", help="end of turn: journal, store, one upkeep step")
     p.add_argument("--jsonl", action="store_true",

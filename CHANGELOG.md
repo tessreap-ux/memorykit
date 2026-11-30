@@ -1,5 +1,29 @@
 # Changelog
 
+## 5.0.6
+
+### Next-turn tail check
+
+No daily rechecks: every check rides the next turn.
+
+- `post-turn` leaves a small receipt in the state table: the ids the turn left in the DB and the log file and byte offset of each one's log line.
+- `pre-turn`, after the gated repair and before recall, checks the last two receipts (`MEMORYKIT_TAIL_DEPTH`, default 2). It checks that each row is still in the DB and that its capture line is still in the markdown log (read at the recorded offset, falling back to that one day's file). It also notes a turn that started and never finished (a pre-turn with no post-turn after it), and, with `MEMORYKIT_EXPECTED_INTERVAL` set in seconds (default 0, off), a longer gap since the previous turn. The first turn after `init` or `upgrade` checks against a baseline, the store's newest row, the same way.
+- It only records. Each finding is logged once, as one `tail_miss` (rows or log lines missing) or `tail_drift` (unfinished turn, gap) record per pre-turn, printed on stderr, and kept in state. It never repairs, deletes, or re-writes a row. Running pre-turn again does not log the same finding twice.
+- `health` lists unacknowledged findings under a new `notes` field and in `tail_unacked`, without changing its exit code. The new `tail` command shows the last check and the findings; `tail --ack` clears them and writes a `tail_ack` record. `reindex` ignores all three record types.
+- Cost is O(rows of the last turns): no daemon, scheduler, or full-log scan. `MEMORYKIT_TAIL_CHECK=0` turns it off (no receipts, no checks). `pre-turn --no-tail` (`pre_turn(..., tail=False)`) skips it for extra recall calls inside one turn.
+- adapters/chatlog: calls `post_turn` with an empty batch on a turn with nothing new, so the next pre-turn doesn't read that turn as unfinished.
+
+### Backlog catch-up reconciler
+
+- When settled turns pile up past the health threshold (`SETTLE_TURNS * 4`), for example after a skipped hook, an offline stretch, or a batch landing at once, upkeep's distill slice grows to work the backlog down: the overage plus the normal 2, capped at `MEMORYKIT_UPKEEP_CATCHUP` (default 16; 0 turns catch-up off). The size comes from a cheap SQL estimate (`_settled_estimate`). Under the threshold the slice is the normal 2.
+- A catch-up slice writes a `reconcile` log record (estimate, slice, distilled) and a line on stderr. `reindex` ignores it.
+- The health message for a backlog now says upkeep is catching up, and that post-turn is not being called only if the backlog stays.
+
+### Tests and checks
+
+- New: test_tail_check.py (7 cases), test_reconcile.py (2 cases).
+- On a copy of a real 1,756-row store (10 rows already missing from the log under 5.0.5): `upgrade` set the tail baseline, and four turn cycles found nothing. Catch-up took the backlog from 65 to 30. No rows were lost. After `repair --drift --apply` on that copy, `health` reported `"problems": []`.
+
 ## 5.0.5
 
 - `repair --dedupe-log` now also checks the visible half of each log line, the text before `<!-- mk: -->`, against the record. Before, a hand edit to only the visible .md text still read as a match and the record could be deleted. Now it's kept as `visible line differs from the record (hand edit?)`. Found by Miso.

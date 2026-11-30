@@ -327,8 +327,10 @@ those depends on a call that may never come (a crash, a dropped
 connection, an agent that just stops). v5 makes every piece incremental
 and bounded, and hangs it on the two calls an agent makes every turn.
 
-- **pre_turn** replays the journal, then searches. It writes only access
-  stats, so it stays fast at the start of a turn.
+- **pre_turn** replays the journal, runs the gated drift repair if it is
+  due, checks the previous turn's tail (5.0.6, below), then searches. It
+  writes only access stats and a few state keys, so it stays fast at the
+  start of a turn.
 - **post_turn** appends the turns to `<db>.journal.jsonl` and fsyncs
   *before* touching the database, applies them (each in one SQLite
   transaction, ids derived from session/turn/speaker/text so a retry is a
@@ -341,6 +343,13 @@ and bounded, and hangs it on the two calls an agent makes every turn.
   live in the state table and wrap, so the whole store is visited every
   ~N/25 turns. Each part commits on its own and is wrapped so a failing
   part never fails the turn.
+- **Backlog catch-up (5.0.6):** when settled turns pile up past the health
+  threshold (`SETTLE_TURNS * 4`: a skipped hook, an offline stretch, a
+  batch landing at once), the distill part takes a bigger slice, enough to
+  get back under, capped at `MEMORYKIT_UPKEEP_CATCHUP` (16; 0 turns it
+  off). The size comes from a cheap SQL estimate. A catch-up slice writes a
+  `reconcile` log record (reindex ignores it) and a line on stderr; under
+  the threshold the slice is the normal 2 again.
 - **Decay is lazy:** `gc_score` already computes decay from `learned_at`
   at the moment a row is scored, so a month offline needs no catch-up;
   the next slice simply sees older timestamps.
@@ -357,6 +366,42 @@ Crash windows, and what closes each one:
 
 SQLite runs in WAL mode with `synchronous=FULL`, so a committed turn
 survives power loss and readers never block the writer.
+
+### The next-turn tail check (5.0.6)
+
+No daily rechecks: every check rides the next turn. At the end of each
+post-turn, memorykit keeps a small receipt in its state table: the ids that
+turn left in the database and the log file and byte offset of each one's
+log line. At the start of each pre-turn (after the gated repair, before
+recall) it reads the last `MEMORYKIT_TAIL_DEPTH` (2) receipts and checks:
+
+1. **Did the writes land, and are they still there?** Each receipt id is
+   still a row, and its capture line is still in the markdown log (read at
+   the recorded offset first; if the file moved under it, that one day's
+   file is scanned).
+2. **Gaps.** A pre-turn since the last post-turn means a turn started and
+   never finished (`unfinished_turn`). With `MEMORYKIT_EXPECTED_INTERVAL`
+   set (seconds; default 0, off), a longer silence since the previous turn
+   is a `gap`.
+3. **After init or upgrade** the receipt is the store's newest row (the
+   baseline), checked the same way on the first turn.
+
+Because it reads two receipts, a row the previous turn wrote and something
+removed a turn later is still caught. Cost is O(rows of the last turns): no
+daemon, no scheduler, no full-log scan.
+
+It only records. A finding is written once as one `tail_miss` (rows or log
+lines missing) or `tail_drift` (unfinished turn, gap) log record per
+pre-turn, printed on stderr, and kept in state until `tail --ack`. It never
+repairs, deletes, or re-writes a missing row; that stays a human call
+(`repair --drift`, or `reindex` from the log). Each finding has a key, so
+running pre-turn again does not log it twice. `health` shows unacknowledged
+findings under `notes` without changing its exit code. `reindex` ignores
+tail records. `MEMORYKIT_TAIL_CHECK=0` turns it off entirely (no receipts,
+no checks). Pre-turn is meant once per turn: pass `--no-tail`
+(`tail=False` in Python) for extra recall calls inside one turn, and call
+post-turn even on a turn with nothing to store (an empty batch) so the next
+pre-turn does not read that turn as unfinished; the `chatlog` adapter does.
 
 ## Cross-layer audit (correlate)
 
