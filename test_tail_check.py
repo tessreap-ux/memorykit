@@ -138,12 +138,17 @@ def test_log_line_removed():
     t = tail_state(db)
     assert [f["what"] for f in t["unacked"]] == ["log_line"], t
     code, out, _ = run(db, "tail", "--ack")
-    assert json.loads(out)["acked"] == 1
+    acked = json.loads(out)
+    assert [f["what"] for f in acked["acked"]] == ["log_line"], acked   # 5.0.7
+    assert acked["unacked"] == [], acked     # what it just cleared is not "unacked"
     assert tail_state(db)["unacked"] == [] and ops(db).get("tail_ack") == 1
     code, h = health(db)
     assert not h.get("notes"), h       # acked; the drift itself is health's problem
     assert h["in_db_not_in_log"] == 1, h
-    print("tail: removed log line recorded, ack clears it: ok")
+    code, out, _ = run(db, "tail", "--ack")    # nothing left: no "acked" field
+    again = json.loads(out)
+    assert again["unacked"] == [] and "acked" not in again, again
+    print("tail: removed log line recorded, ack clears it and reports it as acked: ok")
 
 
 def test_unfinished_turn():
@@ -216,6 +221,54 @@ def test_gap_and_reindex():
     print("tail: expected-interval gap recorded; reindex ignores tail records: ok")
 
 
+_CHILD = r"""
+import json, sys, time
+sys.path.insert(0, sys.argv[1])
+import memorykit as mk
+db, n, delay, go = sys.argv[2], sys.argv[3], float(sys.argv[4]), float(sys.argv[5])
+if delay:   # widen the race: sleep between reading tail_posts and writing it back
+    real = mk.state_get
+    def slow(db_, key, *a, **k):
+        v = real(db_, key, *a, **k)
+        if key == "tail_posts":
+            time.sleep(delay)
+        return v
+    mk.state_get = slow
+while time.time() < go:
+    time.sleep(0.005)
+ids = mk.post_turn(db, [{"speaker": "user", "source": "u", "session": "c" + n,
+                         "turn": n, "text": "concurrent turn " + n + " about herons"}],
+                   upkeep=False)
+print(json.dumps(ids))
+"""
+
+
+def test_concurrent_post_turns_keep_both_receipts():
+    """5.0.7: the receipt is written under the writer lock. Two post-turns
+    running at once, in two processes on one DB, both leave their receipt,
+    even with a delay forced between the read and the write of tail_posts."""
+    import time
+    for delay in ("0.6", "0"):
+        db = fresh()
+        go = str(time.time() + 1.5)
+        procs = [subprocess.Popen([sys.executable, "-c", _CHILD, HERE, db, str(n),
+                                   delay, go], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, env=BASE)
+                 for n in (1, 2)]
+        res = [p.communicate(timeout=120) for p in procs]
+        assert all(p.returncode == 0 for p in procs), res
+        assert not any("receipt skipped" in e for _, e in res), res
+        want = sorted(i for out, _ in res for i in json.loads(out.strip().splitlines()[-1]))
+        c = sqlite3.connect(db)
+        posts = json.loads(c.execute("select value from memorykit_state "
+                                     "where key='tail_posts'").fetchone()[0])
+        c.close()
+        got = sorted(i for p in posts for i in p["ids"])
+        assert len(posts) == 2 and got == want and len(want) == 2, (delay, posts, want)
+        assert rowcount(db) == 2
+    print("tail: two concurrent post-turns keep both receipts: ok")
+
+
 if __name__ == "__main__":
     test_clean_two_turns()
     test_row_deleted_recorded_once()
@@ -224,4 +277,5 @@ if __name__ == "__main__":
     test_idempotent()
     test_env_disables()
     test_gap_and_reindex()
-    print("all tail tests passed (7)")
+    test_concurrent_post_turns_keep_both_receipts()
+    print("all tail tests passed (8)")
