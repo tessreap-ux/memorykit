@@ -50,3 +50,7 @@ To roll back to 5.0.5: put its `memorykit.py` back. The tail and reconcile recor
 ## 5.0.6 -> 5.0.7
 
 Replace `memorykit.py`; no migration. If a script reads `tail --ack` output, `"acked"` is now the list of cleared findings (was a count) and `"unacked"` is `[]`.
+
+## 5.0.7 -> 5.0.8
+
+Replace `memorykit.py`; no migration. `writer_lock` now also serializes threads within one process, not just processes.

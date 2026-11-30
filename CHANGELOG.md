@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.0.8
+
+One fix found by an outside audit of 5.0.7. Nothing else changed.
+
+- `writer_lock` is now re-entrant per thread, not per process. Before, a second thread in the same process saw the lock as already held and went straight through, so two threads calling `post_turn` on one DB could store both rows but keep only one tail receipt (with only a `receipt skipped` line on stderr). Each DB now has a module-level `threading.RLock` taken before the flock, and the re-entry depth is kept per thread (`threading.local`), so other threads wait and the holding thread can still nest. The cross-process flock on `<db>.lock` is unchanged. The lock's timeout now covers the wait for the thread lock and the flock together.
+- Tests: test_tail_check.py gains a concurrent-threads case (three threads in one process on one DB, with and without a forced delay between reading and writing the receipt list; every receipt must be present and nothing logged as skipped) and a same-thread re-entrancy case (nested `writer_lock` must not deadlock, and the lock is released afterwards) (10 cases).
+
 ## 5.0.7
 
 Two fixes found by an outside audit of 5.0.6. Nothing else changed.
