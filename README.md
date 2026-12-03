@@ -31,13 +31,13 @@ Vectors are optional; without them it runs on BM25 keyword search.
 5.x printed recall on stdout and trusted the host to put it in front of the
 model. Many hosts never do: they inject a **fixed list of files** every turn
 (AGENTS.md, USER.md, MEMORY.md, ...), so recall never reached the model, the
-agent kept everything in MEMORY.md, and a reconciler trimming MEMORY.md
-deleted the lines the agent most wanted in view. 6.0 makes memorykit the
+agent kept everything in MEMORY.md, and a host-side compactor trimming
+MEMORY.md deleted the lines the agent most wanted in view. 6.0 makes memorykit the
 agent's primary memory by writing into a file the host already injects.
 
 ```sh
 memorykit --db ~/agent/memory.db install --primary \
-    --context-file ~/agent/MEMORY.md --pin-pattern '\[PIN\]'
+    --context-file ~/agent/MEMORY.md
 ```
 
 That one step creates or upgrades the store, mirrors MEMORY.md, attaches it,
@@ -58,15 +58,15 @@ and prints the two calls the host must make each turn (`pre-turn --pins
 * **`pin <id>` / `pin --text "..."` / `unpin <id>` / `pin --list`**: pinned
   entries are exempt from gc, dedup removal, merge, quarantine and sleep's
   distill-and-wipe. Only an explicit correction (`--supersedes`, `supersede`)
-  retires a pin, and the correction inherits it. A host reconciler that trims
+  retires a pin, and the correction inherits it. A host compactor that trims
   the block is harmless: it is back next turn.
 * **`watch-file F`** (or `attach --ingest`): every pre-turn mirrors F unit by
   unit (`--unit line|paragraph`), keyed by content hash, skipping the managed
   block. A unit the host removes keeps its node, flagged `source_present=0`,
   and stays recallable; the block labels it "trimmed from F". memorykit never
   deletes, asks for, or performs truncation of host files.
-  `--pin-pattern REGEX` pins new units that match (e.g. lines a guard script
-  marks as pins).
+* Optional: `adapters/pin_marker.py` pins every line of a file that matches a
+  marker regex, for hosts that mark pins in the file itself (not part of core).
 
 Recall in the block skips lines still present in an attached file (the host
 already shows them) and pins (already shown), so the budget goes to what the

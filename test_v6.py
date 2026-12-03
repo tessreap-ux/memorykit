@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""memorykit 6.0 tests: primary mode (attach, pins, watch-file, upgrade).
+"""memorykit 6.x tests: primary mode (attach, pins, watch-file, upgrade), and
+6.1: --pin-pattern removed from core, adapters/pin_marker.py.
 
     python3 test_v6.py                            # keyword mode (fast, stdlib only)
     MEMORYKIT_TEST_VECTOR=1 python3 test_v6.py    # with the embedder
     MEMORYKIT_LEGACY5=/path/to/5.0.8/memorykit.py # else `git show 3fb0842:memorykit.py`
     MEMORYKIT_STORE_COPY=/path/to/copy/of/a/5.x.db  # optional: upgrade a real store copy
+    MEMORYKIT_LEGACY6=/path/to/6.0.0/memorykit.py # else `git show 8754434:memorykit.py`
 
 Every scenario runs the real CLI in a subprocess. Prints one PASS/FAIL line per
 check and an E2E line with the measured numbers.
@@ -24,6 +26,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MK = os.path.join(HERE, "memorykit.py")
+PIN_MARKER = os.path.join(HERE, "adapters", "pin_marker.py")
 RESULTS = []
 BEGIN = b"<!-- memorykit:begin v6 -->"
 END = b"<!-- memorykit:end -->"
@@ -630,26 +633,31 @@ def t_e2e():
             pin_at.pop(0)
         else:
             line = (f"- 2026-11-{1 + i % 28:02d} note {i}: {' '.join(rnd.sample(WORDS, 9))} "
-                    f"ref-{i:04d} decided with Tess")
+                    f"ref-{i:04d} decided with the team")
         body.append(line)
         size += len(line) + 1
         i += 1
     assert not pin_at, "file too short for the pins"
-    text = "# MEMORY.md (Tess)\n\n" + "\n".join(body) + "\n"
+    text = "# MEMORY.md\n\n" + "\n".join(body) + "\n"
     wr(f, text.encode())
     size0 = os.path.getsize(f)
     run(db, "init")
     t0 = time.time()
-    rc, out, err = run(db, "install", "--primary", "--context-file", f,
-                       "--pin-pattern", r"\[PIN\]")
+    rc, out, err = run(db, "install", "--primary", "--context-file", f)
     t_install = time.time() - t0
     check("e2e: install --primary attaches, mirrors and prints the host calls",
           rc == 0 and "pre-turn --pins --query" in out and "post-turn --jsonl" in out,
           (out + err)[-300:])
+    # 6.1: the 7 rules are pinned by the optional adapter, not by core
+    rc, pout, perr = pin_marker(db, f)
     npins = q1(db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1")[0]
+    npins_mirror = q1(db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1 "
+                          "AND project='mirror'")[0]
+    check(f"e2e: pin_marker pinned the 7 rule lines' own mirror nodes ({npins_mirror}/7)",
+          rc == 0 and npins == 7 and npins_mirror == 7, (pout + perr)[-300:])
     nmirror = q1(db, "SELECT COUNT(*) FROM memory_mirror")[0]
-    # reconciler: delete 3 pin lines, >= 20 KB of other lines, and the managed block
-    data = outside(rd(f)).decode()  # the reconciler drops the block too
+    # host compactor: delete 3 pin lines, >= 20 KB of other lines, and the managed block
+    data = outside(rd(f)).decode()  # the compactor drops the block too
     lines = data.split("\n")
     pin_idx = [k for k, ln in enumerate(lines) if ln.startswith("- [PIN]")]
     drop = set(rnd.sample(pin_idx, 3))
@@ -685,26 +693,239 @@ def t_e2e():
     present0 = q1(db, "SELECT COUNT(*) FROM memory_mirror WHERE present=0")[0]
     rows_lost = nmirror - q1(db, "SELECT COUNT(*) FROM memory_item WHERE project='mirror' "
                                  "AND status!='rejected' AND superseded_by IS NULL")[0]
-    check(f"e2e: all 7 pins visible in the block after the reconciler deleted 3 "
+    check(f"e2e: all 7 pins visible in the block after the compactor deleted 3 "
           f"(shown {shown}/7)", shown == 7, blk[:300])
     check(f"e2e: deleted non-pin line recalled (stdout rank {hit_rank}, in block: {in_block})",
           hit_rank is not None and in_block, f"query={query!r}")
-    check("e2e: bytes outside the block are exactly the reconciler's file",
+    check("e2e: bytes outside the block are exactly the compactor's file",
           sha(outside(data)) == sha(host_after_trim))
     check(f"e2e: trimmed lines kept as nodes ({present0} flagged not present, "
           f"{rows_lost} mirror rows lost)", rows_lost == 0 and present0 == len(drop))
-    print(f"E2E  file={size0}B mirrored_units={nmirror} pins_auto={npins} "
-          f"reconciler_cut={size0 - size1}B({len(drop)} lines: 3 pins + "
+    print(f"E2E  file={size0}B mirrored_units={nmirror} pins_adapter={npins} "
+          f"compactor_cut={size0 - size1}B({len(drop)} lines: 3 pins + "
           f"{len(drop) - 3} others, {cut}B non-pin) block={len(blk)}B "
           f"pins_shown={shown}/7 deleted_line_rank={hit_rank} in_block={in_block} "
           f"trimmed_kept={present0} rows_lost={rows_lost} install={t_install:.2f}s "
           f"pre_turn={t_turn:.2f}s", flush=True)
 
 
+# ---------------------------------------------------------------- 8. 6.1: --pin-pattern out of core
+
+def pin_marker(db, f, *a, **kw):
+    p = subprocess.run([sys.executable, PIN_MARKER, "--db", db, "--file", f,
+                        "--memorykit", MK, *a], capture_output=True, text=True, env=env(**kw))
+    return p.returncode, p.stdout, p.stderr
+
+
+def _logsig(db):
+    """Every memory-log file and its sha256: proof nothing was logged."""
+    out = {}
+    for p in sorted(glob.glob(os.path.join(os.path.dirname(db), "memory-log", "*.md"))):
+        out[os.path.basename(p)] = sha(rd(p))
+    return out
+
+
+def _dbsig(db):
+    c = sqlite3.connect(db)
+    try:
+        return (sorted(tuple(map(str, r)) for r in c.execute(
+                    "SELECT id, pinned, status, updated, source_present FROM memory_item")),
+                sorted(tuple(map(str, r)) for r in c.execute(
+                    "SELECT * FROM memorykit_state")),
+                sorted(tuple(map(str, r)) for r in c.execute("SELECT * FROM memory_mirror")))
+    finally:
+        c.close()
+
+
+def t_cli_rejects_pin_pattern():
+    d, db = fresh()
+    f = os.path.join(d, "MEMORY.md")
+    wr(f, HOST)
+    run(db, "init")
+    before = _dbsig(db)
+    for args in (("attach", "--context-file", f, "--ingest", "--pin-pattern", r"\[PIN\]"),
+                 ("watch-file", f, "--pin-pattern", r"\[PIN\]"),
+                 ("install", "--primary", "--context-file", f, "--pin-pattern", r"\[PIN\]")):
+        rc, out, err = run(db, *args)
+        check(f"6.1: `{args[0]} --pin-pattern` is refused, pointing to the adapter",
+              rc == 2 and "removed in memorykit 6.1.0" in err
+              and "adapters/pin_marker.py" in err, (rc, err[-200:]))
+    check("6.1: a refused --pin-pattern registers nothing and changes no row nor file",
+          _dbsig(db) == before and rd(f) == HOST)
+    rc, out, err = run(db, "attach", "--help")
+    check("6.1: --pin-pattern is gone from attach --help", "pin-pattern" not in out, out[-200:])
+    p = subprocess.run(["sh", os.path.join(HERE, "install.sh"), "--pin-pattern", "x"],
+                       capture_output=True, text=True)
+    check("6.1: install.sh --pin-pattern exits 2 naming the adapter",
+          p.returncode == 2 and "pin_marker.py" in p.stderr, (p.returncode, p.stderr[-200:]))
+
+
+def _marked_file(n_pins, n_other, tag="[PIN]", seed=61):
+    rnd = random.Random(seed)
+    pins = [f"{tag} rule {k}: {' '.join(rnd.sample(WORDS, 6))} must always hold"
+            for k in range(n_pins)]
+    lines = [f"- note {i}: {' '.join(rnd.sample(WORDS, 8))} ref-{i:04d}" for i in range(n_other)]
+    for k, p in enumerate(pins):
+        lines.insert(2 + k * 5, f"- {p}")
+    return pins, ("# MEMORY.md\n\n" + "\n".join(lines) + "\n").encode()
+
+
+def t_pin_marker():
+    # (a) file not watched: each matching line becomes a new pinned entry
+    d, db = fresh()
+    f = os.path.join(d, "notes.md")
+    pins, data = _marked_file(5, 30)
+    wr(f, data)
+    run(db, "init")
+    run(db, "capture", "--speaker", "user", "--text", "an unrelated fact about the canal boat")
+    db0, log0 = _dbsig(db), _logsig(db)
+    rc, out, err = pin_marker(db, f, "--dry-run")
+    check("pin_marker: --dry-run reports 5 lines it would pin",
+          rc == 0 and "would pin=5" in out and out.count("would pin (new entry)") == 5,
+          (out + err)[-300:])
+    check("pin_marker: --dry-run writes nothing (rows, state, memory-log, the file)",
+          _dbsig(db) == db0 and _logsig(db) == log0 and rd(f) == data)
+    rc, out, err = pin_marker(db, f)
+    np = q1(db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1")[0]
+    rc2, lst, _ = run(db, "pin", "--list")
+    check("pin_marker: pins every matching line (5/5, all in pin --list)",
+          rc == 0 and "pinned=5" in out and np == 5 and all(p in lst for p in pins),
+          (out + err)[-300:])
+    sig = _dbsig(db)
+    rc, out, err = pin_marker(db, f)
+    check("pin_marker: a second run is a no-op (idempotent)",
+          rc == 0 and "pinned=0 already=5" in out and _dbsig(db) == sig, out[-200:])
+    rc, out, err = pin_marker(db, f, "--dry-run")
+    check("pin_marker: --dry-run after pinning would pin nothing", "would pin=0" in out, out)
+    # a custom pattern; non-matching lines stay unpinned
+    with open(f, "ab") as fh:
+        fh.write(b"- KEEP: the spare key is under the blue flowerpot by the shed\n")
+    rc, out, err = pin_marker(db, f, "--pattern", r"^- KEEP:")
+    np2 = q1(db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1")[0]
+    check("pin_marker: --pattern picks only its own marker", rc == 0 and np2 == 6
+          and "matched=1" in out, (out + err)[-200:])
+    rc, out, err = pin_marker(db, f, "--pattern", "([")
+    check("pin_marker: a bad --pattern exits 2", rc == 2 and "bad --pattern" in err, err)
+
+    # (b) file watched: the line's own mirror node is pinned (as 6.0.0 did)
+    d, db = fresh()
+    f = os.path.join(d, "MEMORY.md")
+    pins, data = _marked_file(4, 20, seed=62)
+    wr(f, data)
+    run(db, "init")
+    run(db, "watch-file", f)
+    rc, out, err = pin_marker(db, f)
+    nm = q1(db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1 AND project='mirror'")[0]
+    nall = q1(db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1")[0]
+    check("pin_marker: on a watched file it pins the mirrored nodes, no duplicates",
+          rc == 0 and nm == 4 and nall == 4, (nm, nall, (out + err)[-200:]))
+    # a new marked line not yet mirrored: mirrored first, then its node pinned
+    with open(f, "ab") as fh:
+        fh.write(b"- [PIN] rule new: always lock the shed before the storm\n")
+    rc, out, err = pin_marker(db, f)
+    nm = q1(db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1 AND project='mirror'")[0]
+    check("pin_marker: a new marked line in a watched file is mirrored, then pinned",
+          rc == 0 and nm == 5 and q1(db, "SELECT COUNT(*) FROM memory_item WHERE "
+                                         "pinned=1")[0] == 5, (out + err)[-200:])
+    rc, out, err = run(db, "pre-turn", "--query", "shed")
+    check("pin_marker: no stored-pattern warning on a 6.1 store", "pin_pattern" not in err, err)
+
+
+def legacy6():
+    p = os.environ.get("MEMORYKIT_LEGACY6", "")
+    if p and os.path.exists(p):
+        return p
+    p = os.path.join(HERE, "legacy600.py")
+    if os.path.exists(p):
+        return p
+    try:
+        src = subprocess.run(["git", "-C", HERE, "show", "8754434:memorykit.py"],
+                             capture_output=True, text=True, check=True).stdout
+    except Exception:
+        return ""
+    p = os.path.join(tempfile.mkdtemp(prefix="mk600-"), "memorykit.py")
+    open(p, "w").write(src)
+    return p
+
+
+def t_upgrade_from_600():
+    L = legacy6()
+    if not L:
+        print("SKIP  6.0.0 -> 6.1.0 upgrade (no 6.0.0 memorykit.py: set MEMORYKIT_LEGACY6)")
+        return
+    rc, v, _ = run("x", "version", script=L)
+    d, db = fresh()
+    f = os.path.join(d, "MEMORY.md")
+    pins, data = _marked_file(7, 60, seed=600)
+    wr(f, data)
+    rc, out, err = run(db, "install", "--primary", "--context-file", f,
+                       "--pin-pattern", r"\[PIN\]", script=L)
+    turns = "\n".join(json.dumps({"speaker": "user" if i % 2 else "agent", "session": "s",
+                                  "turn": str(i), "text": f"turn {i}: the {WORDS[i]} plan "
+                                  f"is settled for week {i}"}) for i in range(12)) + "\n"
+    run(db, "post-turn", "--jsonl", stdin=turns, script=L)
+    pinned0 = sorted(r[0] for r in sqlite3.connect(db).execute(
+        "SELECT id FROM memory_item WHERE pinned=1"))
+    rows0 = sorted(r[0] for r in sqlite3.connect(db).execute("SELECT id FROM memory_item"))
+    check(f"upgrade6: 6.0.0 ({v.strip()}) made 7 auto-pins with --pin-pattern",
+          rc == 0 and len(pinned0) == 7, (len(pinned0), err[-200:]))
+    # 6.1.0 opens the store: the stored pin_pattern is ignored with ONE warning
+    rc, out, err = run(db, "pre-turn", "--pins", "--query", "plan")
+    warns = err.count("ignoring pin_pattern")
+    check("upgrade6: 6.1.0 pre-turn on a 6.0.0 pin_pattern config runs (rc 0, no error)",
+          rc == 0 and "Traceback" not in err and "ERROR" not in err, err[-300:])
+    check(f"upgrade6: exactly one stderr warning per run, naming adapters/pin_marker.py "
+          f"({warns})", warns == 1 and "adapters/pin_marker.py" in err, err[-300:])
+    pinned1 = sorted(r[0] for r in sqlite3.connect(db).execute(
+        "SELECT id FROM memory_item WHERE pinned=1"))
+    rows1 = {r[0] for r in sqlite3.connect(db).execute("SELECT id FROM memory_item")}
+    lost = [r for r in rows0 if r not in rows1]
+    blk = block(rd(f))
+    shown = sum(1 for p in pins if p in blk)
+    check(f"upgrade6: pins kept {len(set(pinned0) & set(pinned1))}/7, block shows "
+          f"{shown}/7, rows lost {len(lost)}",
+          pinned1 == pinned0 and shown == 7 and not lost, (len(pinned1), shown, len(lost)))
+    rc, out, err = run(db, "health")
+    check("upgrade6: health has no problems", rc == 0 and '"problems": []' in out, out[-300:])
+    # the stored pattern really is ignored: a new [PIN] line is NOT auto-pinned ...
+    with open(f, "ab") as fh:
+        fh.write(b"- [PIN] rule 8: the porch light stays on when anyone travels\n")
+    rc, out, err = run(db, "pre-turn", "--query", "porch")
+    n = q1(db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1")[0]
+    m = q1(db, "SELECT COUNT(*) FROM memory_item WHERE content LIKE '%porch light%'")[0]
+    check("upgrade6: a new marked line is mirrored but not auto-pinned by core",
+          n == 7 and m == 1, (n, m))
+    # ... the adapter picks it up, and leaves the 7 alone
+    rc, out, err = pin_marker(db, f)
+    n = q1(db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1")[0]
+    check("upgrade6: pin_marker.py pins the new line (8) and finds 7 already pinned",
+          rc == 0 and n == 8 and "pinned=1 already=7" in out, (out + err)[-200:])
+    # re-registering the file clears the stored pattern and the warning
+    run(db, "watch-file", f)
+    rc, out, err = run(db, "pre-turn", "--query", "plan")
+    check("upgrade6: re-running watch-file clears the stored pattern and the warning",
+          rc == 0 and "pin_pattern" not in err and q1(
+              db, "SELECT COUNT(*) FROM memory_item WHERE pinned=1")[0] == 8, err[-200:])
+    # reindex from markdown (6.0.0 records with pin_pattern included) keeps the pins
+    db2 = os.path.join(d, "rebuilt.db")
+    p = subprocess.run([sys.executable, MK, "--db", db2, "reindex", "--md-dir",
+                        os.path.join(d, "memory-log")], capture_output=True, text=True, env=env())
+    pinned2 = sorted(r[0] for r in sqlite3.connect(db2).execute(
+        "SELECT id FROM memory_item WHERE pinned=1"))
+    pinned3 = sorted(r[0] for r in sqlite3.connect(db).execute(
+        "SELECT id FROM memory_item WHERE pinned=1"))
+    check(f"upgrade6: reindex of the 6.0.0+6.1.0 log rebuilds all pins ({len(pinned2)}/8)",
+          p.returncode == 0 and pinned2 == pinned3, p.stderr[-300:])
+    print(f"UPGRADE6  from={v.strip()} pins_before=7 pins_after={len(pinned1)} "
+          f"rows_before={len(rows0)} rows_lost={len(lost)} block_pins={shown}/7 "
+          f"warnings_per_run={warns}", flush=True)
+
+
 def main():
     t = time.time()
     for fn in (t_attach_outside_bytes, t_recreate, t_unbalanced, t_pins, t_watch,
-               t_upgrade, t_budget, t_concurrency, t_e2e):
+               t_upgrade, t_budget, t_concurrency, t_e2e,
+               t_cli_rejects_pin_pattern, t_pin_marker, t_upgrade_from_600):
         try:
             fn()
         except Exception as e:

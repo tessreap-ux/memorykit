@@ -1,5 +1,25 @@
 # Changelog
 
+## 6.1.0
+
+- Removed `--pin-pattern` from `attach`, `watch-file` and `install` (and from
+  install.sh). Auto-pinning lines that match a marker regex was one host's
+  convention (a `[PIN]` tag in its memory file), not a memory feature, so it
+  moved out of core into the optional `adapters/pin_marker.py`: `--db --file
+  [--pattern RE] [--dry-run]`, idempotent, pins the line's mirrored node when
+  the file is watched, else captures it as a new pinned entry.
+- The CLI now refuses `--pin-pattern` with exit 2 and a message naming the
+  adapter, instead of an argparse "unrecognized arguments".
+- Compatibility: a `pin_pattern` stored in a 6.0.0 watch config is ignored (one
+  stderr warning per run, naming adapters/pin_marker.py; re-run `watch-file F`
+  to clear it). Pins it already made stay pinned; `reindex` of a 6.0.0 log
+  rebuilds them. New marked lines are no longer pinned by core.
+- Kept in core, unchanged: `pin` / `unpin` / `pin --list`, the pinned flag, pins
+  always in the managed block, pins exempt from gc, dedup, merge, quarantine
+  and sleep.
+- Docs: Recipe A and the 6.0 notes describe a generic host (fixed list of
+  injected context files, a host-side compactor that may trim them).
+
 ## 6.0.0
 
 Major: memorykit can now be the agent's PRIMARY memory, not a side store. Measured
