@@ -40,10 +40,16 @@ Usage:
   python3 memorykit.py reindex [--md-dir DIR] [--force]
   python3 memorykit.py pre-turn --query "..." [--budget N] [--prefer-source NAME]
   python3 memorykit.py post-turn --jsonl < turns.jsonl      # or --speaker/--text
-  python3 memorykit.py upgrade                # in-place migration from 4.x
+  python3 memorykit.py upgrade                # in-place migration from 4.x / 5.x
   python3 memorykit.py sleep [--apply] [--min-age-hours H] [--distiller CMD]
   python3 memorykit.py end-session --session S
   python3 memorykit.py health
+  python3 memorykit.py install --primary --context-file MEMORY.md [--pin-pattern RE]
+  python3 memorykit.py attach --context-file F [--position top|bottom]
+      [--budget-chars N] [--ingest]       # v6: managed block in a host file
+  python3 memorykit.py detach --context-file F | --all [--unwatch]
+  python3 memorykit.py watch-file F [--unit line|paragraph] [--stop]
+  python3 memorykit.py pin ID | --text "..." | --list ;  unpin ID
 
 Every capture and state change is also appended to ./memory-log/YYYY-MM-DD.md
 (override with MEMORYKIT_MD_DIR), which is what `reindex` rebuilds from.
@@ -73,7 +79,8 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "5.0.8"
+VERSION = "6.0.0"
+SCHEMA_VERSION = 6
 
 # Provenance -> (entry type, default confidence). Agent-originated content
 # is NEVER stored as fact: only user statements and tool observations earn
@@ -260,7 +267,9 @@ CREATE TABLE IF NOT EXISTS memory_item (
     valid_from       TEXT NOT NULL,
     valid_to         TEXT,
     learned_at       TEXT NOT NULL,
-    last_accessed_at TEXT NOT NULL
+    last_accessed_at TEXT NOT NULL,
+    pinned           INTEGER NOT NULL DEFAULT 0, -- v6: 1 = always rendered, exempt from gc/dedup/merge/quarantine
+    source_present   INTEGER                     -- v6 mirror rows: 1 = line still in its host file, 0 = trimmed; NULL = not a mirror
 );
 
 CREATE INDEX IF NOT EXISTS idx_item_project ON memory_item (project);
@@ -296,9 +305,46 @@ CREATE TABLE IF NOT EXISTS memory_feedback (
 );
 
 CREATE INDEX IF NOT EXISTS idx_feedback_memory ON memory_feedback (memory_id);
+
+-- v6: host memory files mirrored line by line (`watch-file`). One row per
+-- (file, content hash). Rows are never deleted: a line the host trims keeps
+-- its node, flagged present = 0, and stays recallable.
+CREATE TABLE IF NOT EXISTS memory_mirror (
+    path       TEXT NOT NULL,              -- absolute path of the host file
+    hash       TEXT NOT NULL,              -- sha1 of the whitespace-normalized unit
+    item_id    TEXT NOT NULL,              -- memory_item.id of the node
+    present    INTEGER NOT NULL DEFAULT 1, -- 1 = in the file at the last pre-turn
+    first_seen TEXT NOT NULL,
+    last_seen  TEXT NOT NULL,
+    PRIMARY KEY (path, hash)
+);
 """
 
 SYSTEM_PREDICATES = ("derived_from", "distilled_from")
+
+
+_V6_BACKED_UP = {}  # abs db path -> the pre-v6 backup made this process
+
+
+def _v6_backup(db):
+    """One copy of a pre-v6 database before its first v6 column is added.
+    `upgrade` makes its own (and says so); any other first contact with a
+    5.x store by 6.x code lands here, so no path migrates without a copy."""
+    path = db_path_of(db)
+    if not path or os.path.abspath(path) in _V6_BACKED_UP:
+        return
+    if os.environ.get("MEMORYKIT_NO_V6_BACKUP") == "1":
+        return
+    if not db.execute("SELECT 1 FROM memory_item LIMIT 1").fetchone():
+        return  # empty store: nothing to lose
+    bak = f"{path}.pre-v6-{datetime.datetime.now():%Y%m%d-%H%M%S}.bak"
+    dst = sqlite3.connect(bak)
+    try:
+        db.backup(dst)
+    finally:
+        dst.close()
+    _V6_BACKED_UP[os.path.abspath(path)] = bak
+    print(f"memorykit: v6 migration, backup first: {bak}", file=sys.stderr)
 
 
 def migrate(db):
@@ -309,6 +355,22 @@ def migrate(db):
     if cols:
         db.execute("CREATE INDEX IF NOT EXISTS idx_edge_subject"
                    " ON memory_edge (subject_id, predicate)")
+    icols = [r[1] for r in db.execute("PRAGMA table_info(memory_item)")]
+    if icols and ("pinned" not in icols or "source_present" not in icols):
+        try:
+            _v6_backup(db)
+        except Exception as e:  # no copy, no migration
+            raise sqlite3.OperationalError(f"v6 backup failed, not migrating: {e}")
+        if "pinned" not in icols:
+            db.execute("ALTER TABLE memory_item ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        if "source_present" not in icols:
+            db.execute("ALTER TABLE memory_item ADD COLUMN source_present INTEGER")
+    if icols:
+        db.execute("CREATE INDEX IF NOT EXISTS idx_item_pinned ON memory_item (pinned)")
+        db.execute("""CREATE TABLE IF NOT EXISTS memory_mirror (
+    path TEXT NOT NULL, hash TEXT NOT NULL, item_id TEXT NOT NULL,
+    present INTEGER NOT NULL DEFAULT 1, first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL, PRIMARY KEY (path, hash))""")
 
 
 def init_db(db_path):
@@ -461,8 +523,29 @@ def novelty_adjust(db, text, salience):
 
 # ---------------------------------------------------------------- tombstoning
 
+MIRROR_PROJECT = "mirror"  # v6: nodes mirrored from host memory files
+
+
+def _col(row, name, default=None):
+    try:
+        return row[name] if name in row.keys() else default
+    except (AttributeError, TypeError):
+        return default
+
+
+def is_pinned(row):
+    return bool(_col(row, "pinned", 0))
+
+
+def is_keeper(row):
+    """v6: rows automation must never retire: pinned rows and mirrored host
+    lines (a trimmed line has nowhere else to live)."""
+    return is_pinned(row) or _col(row, "project") == MIRROR_PROJECT
+
+
 def is_exempt(row, md):
-    return row["salience"] >= 9 or (isinstance(md, dict) and md.get("protected"))
+    return (row["salience"] >= 9 or (isinstance(md, dict) and md.get("protected"))
+            or is_keeper(row))
 
 
 def tombstone(db, eid, reason, cascade=False, at=None):
@@ -471,7 +554,7 @@ def tombstone(db, eid, reason, cascade=False, at=None):
     Exempt entries (salience >= 9 or metadata.protected) are never pulled
     down by a cascade; they are flagged `orphaned_parent` instead."""
     row = db.execute(
-        "SELECT status, metadata, salience FROM memory_item WHERE id = ?",
+        "SELECT status, metadata, salience, pinned, project FROM memory_item WHERE id = ?",
         (eid,)).fetchone()
     if not row or row["status"] == "rejected":
         return
@@ -485,6 +568,12 @@ def tombstone(db, eid, reason, cascade=False, at=None):
         md["orphaned_parent"] = reason
         db.execute("UPDATE memory_item SET metadata=? WHERE id=?",
                    (json.dumps(md), eid))
+        return
+    if is_pinned(row) and not str(reason).startswith(("superseded by", "supersession key")):
+        # v6: a pin holds against gc, dedup, merge and quarantine. Only an
+        # explicit correction (supersede) retires it, and the pin moves on.
+        print(f"memorykit: held pinned {short(eid)} ({reason}); unpin first",
+              file=sys.stderr)
         return
     at = at or now_iso()
     md["tombstoned_at"] = at
@@ -562,15 +651,16 @@ def cmd_capture(args):
     now = getattr(args, "force_at", None) or now_iso()
     if args.protected:
         metadata["protected"] = True
+    pinned = 1 if getattr(args, "pinned", False) else 0
     db.execute(
         """INSERT INTO memory_item
            (id, created, updated, project, session_key, type, content,
             salience, confidence, metadata, embedding, status,
-            valid_from, learned_at, last_accessed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?)""",
+            valid_from, learned_at, last_accessed_at, pinned)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?)""",
         (new_id, now, now, args.project, args.session or "", mtype, content,
          salience, confidence, json.dumps(metadata),
-         json.dumps(vecs[0]) if vecs else None, now, now, now))
+         json.dumps(vecs[0]) if vecs else None, now, now, now, pinned))
     retired = []
     targets = list(metadata.get("supersedes", []))
     for old_id in list(targets):
@@ -603,6 +693,13 @@ def cmd_capture(args):
             retired.append(p["id"])
         if prior:
             print(f"supersession-key {skey}: retired {len(prior)} prior version(s)")
+    if retired and not pinned:
+        # v6: a correction of a pinned entry inherits the pin.
+        q = ",".join("?" * len(retired))
+        if db.execute(f"SELECT 1 FROM memory_item WHERE pinned=1 AND id IN ({q})",
+                      retired).fetchone():
+            pinned = 1
+            db.execute("UPDATE memory_item SET pinned=1 WHERE id=?", (new_id,))
     for parent in parent_ids:
         db.execute(
             """INSERT INTO memory_edge
@@ -622,7 +719,7 @@ def cmd_capture(args):
             "supersedes": sorted(set(retired)), "supersession_key": skey or "",
             "parents": parent_ids, "protected": bool(args.protected),
             "novelty": novelty, "source": src,
-            "quote": metadata.get("quote", {})},
+            "quote": metadata.get("quote", {}), "pinned": bool(pinned)},
             f"[{provenance}] {text}")
     # Terse receipt: the id and the one number that decides its fate.
     print(f"saved id={short(new_id)} salience={salience}"
@@ -941,8 +1038,14 @@ def cmd_supersede(args):
                (args.new, args.old))
     at = now_iso()
     tombstone(db, args.old, f"superseded by {args.new}", at=at)
+    carried = db.execute("SELECT 1 FROM memory_item WHERE id=? AND pinned=1",
+                         (args.old,)).fetchone() and db.execute(
+        "UPDATE memory_item SET pinned=1 WHERE id=? AND pinned=0", (args.new,)).rowcount
     db.commit()
     db.close()
+    if carried:  # v6: the correction inherits the pin
+        log_md(args.db, {"op": "pin", "id": args.new, "at": at, "why": f"carried from {args.old}"},
+               f"pin {short(args.new)} (carried from {short(args.old)})")
     log_md(args.db, {"op": "supersede", "old": args.old, "new": args.new,
                      "at": at},
            f"supersede {args.old} -> {args.new}")
@@ -959,6 +1062,11 @@ def identifier_only_diff(a, b):
 def provenance_rank(row):
     # Facts outrank notes; higher confidence breaks ties.
     return (0 if row["type"] == "fact" else 1, -row["confidence"])
+
+
+def dedup_rank(row):
+    # v6: a pinned or mirrored row is always the one kept.
+    return (0 if is_keeper(row) else 1,) + provenance_rank(row)
 
 
 def _norm_text(c):
@@ -1025,7 +1133,9 @@ def cmd_dedup(args):
     for a, b, cos, txt in dedup_candidates(rows):
         if a["id"] in seen or b["id"] in seen:
             continue
-        keep, drop = sorted([a, b], key=provenance_rank)
+        keep, drop = sorted([a, b], key=dedup_rank)
+        if is_keeper(drop):
+            continue  # v6: both pinned/mirrored; neither is retired
         merges.append((keep["id"], drop["id"], cos, txt))
         seen.add(drop["id"])
     if not merges:
@@ -1474,7 +1584,7 @@ def is_settled(db, t):
     if t["session_key"] and t["session_key"] in ended:
         return True
     newer = db.execute(
-        "SELECT COUNT(*) FROM memory_item WHERE project != ? AND learned_at > ?",
+        "SELECT COUNT(*) FROM memory_item WHERE project NOT IN (?, 'mirror') AND learned_at > ?",
         (SEMANTIC_PROJECT, t["learned_at"])).fetchone()[0]
     return newer >= SETTLE_TURNS
 
@@ -1642,7 +1752,8 @@ def _log_from_row(db_path, eid):
         "supersession_key": md.get("supersession_key", ""),
         "parents": md.get("parent_ids", []), "protected": bool(md.get("protected")),
         "novelty": md.get("novelty", ""), "source": md.get("source", ""),
-        "quote": md.get("quote", {})},
+        "quote": md.get("quote", {}), "pinned": bool(_col(r, "pinned", 0)),
+        **({"mirror": md["mirror"]} if md.get("mirror") else {})},
         f"[{md.get('provenance', 'agent-said')}] {text}")
     return True
 
@@ -1799,7 +1910,9 @@ def dedup_step(db_path, n=None):
                     if txt < DEDUP_TEXT or identifier_only_diff(p["content"] or "",
                                                                 c["content"] or ""):
                         continue
-                keep, drop = sorted([p, c], key=provenance_rank)
+                keep, drop = sorted([p, c], key=dedup_rank)
+                if is_keeper(drop):
+                    continue  # v6: both pinned/mirrored; neither is retired
                 db.execute("UPDATE memory_item SET superseded_by=? WHERE id=?",
                            (keep["id"], drop["id"]))
                 tombstone(db, drop["id"], f"dedup merged into {keep['id']}", at=at)
@@ -1858,7 +1971,7 @@ def _settled_estimate(db_path):
     db = connect(db_path)
     try:
         stamps = [r[0] for r in db.execute(
-            "SELECT learned_at FROM memory_item WHERE project != ? "
+            "SELECT learned_at FROM memory_item WHERE project NOT IN (?, 'mirror') "
             "ORDER BY learned_at DESC LIMIT ?",
             (SEMANTIC_PROJECT, SETTLE_TURNS)).fetchall()]
         if len(stamps) < SETTLE_TURNS:
@@ -1867,7 +1980,7 @@ def _settled_estimate(db_path):
                 - datetime.timedelta(hours=SETTLE_HOURS)).isoformat()
         floor = stamps[-1]
         return db.execute(
-            "SELECT COUNT(*) FROM memory_item WHERE project != ? AND "
+            "SELECT COUNT(*) FROM memory_item WHERE project NOT IN (?, 'mirror') AND "
             "status != 'rejected' AND superseded_by IS NULL AND salience >= ? "
             "AND (learned_at < ? OR learned_at < ?)",
             (SEMANTIC_PROJECT, SLEEP_MIN_SALIENCE, floor, aged)).fetchone()[0]
@@ -1916,22 +2029,42 @@ def _distill_step(db_path, limit=None):
 # ------------------------------------------------- v5: the two-hook contract
 
 def pre_turn(db_path, query, budget=250, prefer_source="", limit=6,
-             chars=220, repair=False, tail=True):
+             chars=220, repair=False, tail=True, pins=False, attach=True):
     """Start of turn. Repairs any interrupted write, checks the previous
     turn's tail (5.0.6; tail=False for extra recall calls inside one turn),
     then returns the hits
     for `query` as terse lines within ~`budget` tokens. With prefer_source,
-    up to two slots (and ~40% of the budget) go to that speaker first."""
+    up to two slots (and ~40% of the budget) go to that speaker first.
+
+    v6: then mirrors every watched file and rewrites the managed block in
+    every attached file (attach=False skips both, for extra recall calls
+    inside one turn). pins=True puts every pinned entry ahead of the hits."""
     if not os.path.exists(db_path):
         init_db_quiet(db_path)
     replay_journal(db_path)
     _maybe_repair(db_path, force=repair)
     if tail:
         tail_check(db_path)  # the previous turn's tail: record, never repair
-    if not (query or "").strip():
-        return ""
-    with writer_lock(db_path):  # search bumps access stats: one writer at a time
-        return _pre_turn_search(db_path, query, budget, prefer_source, limit, chars)
+    if attach:
+        v6_turn(db_path, "", render=False)  # mirror first: recall sees fresh lines
+    out = ""
+    if (query or "").strip():
+        with writer_lock(db_path):  # search bumps access stats: one writer at a time
+            out = _pre_turn_search(db_path, query, budget, prefer_source, limit, chars)
+    if attach:
+        with writer_lock(db_path):
+            db = connect(db_path)
+            att = state_get(db, "v6_attach", {}) or {}
+            db.close()
+            for p, cfg in att.items():
+                try:
+                    _render_one(db_path, p, cfg, query or "")
+                except Exception as e:  # never cost the turn its recall
+                    print(f"memorykit: attach {p} skipped: {e}", file=sys.stderr)
+    if pins:
+        pl = pinned_lines(db_path)
+        out = "\n".join(pl + ([out] if out else []))
+    return out
 
 
 REPAIR_EVERY = int(os.environ.get("MEMORYKIT_REPAIR_EVERY", "0"))
@@ -2277,7 +2410,9 @@ def init_db_quiet(db_path):
 def cmd_pre_turn(args):
     out = pre_turn(args.db, args.query, args.budget, args.prefer_source,
                    args.limit, args.chars, repair=args.repair,
-                   tail=not getattr(args, "no_tail", False))
+                   tail=not getattr(args, "no_tail", False),
+                   pins=getattr(args, "pins", False),
+                   attach=not getattr(args, "no_attach", False))
     print(out or ("(no matches)" if args.query.strip() else ""))
     return 0
 
@@ -2326,34 +2461,51 @@ def cmd_upkeep(args):
 
 
 def cmd_upgrade(args):
-    """Migrate an existing install in place: back up, add what v5 needs,
-    switch to WAL, finish any journal. Idempotent; data never moves."""
+    """Migrate an existing install in place: back up, add what v5 and v6
+    need (v6: pinned, source_present, memory_mirror), switch to WAL, finish
+    any journal. Idempotent; data never moves; additive only."""
     path = args.db
     if not os.path.exists(path):
         init_db_quiet(path)
-        print(f"upgrade: no database at {path}; created a fresh v5 one")
+        db = connect(path)
+        state_set(db, "schema_version", SCHEMA_VERSION)
+        db.commit()
+        db.close()
+        print(f"upgrade: no database at {path}; created a fresh v{SCHEMA_VERSION} one")
         return 0
     src = sqlite3.connect(path)
     try:
         before = state_get(src, "schema_version", None)
     except sqlite3.Error:
         before = None
-    if not args.no_backup and before != 5:
-        bak = f"{path}.pre-v5-{datetime.datetime.now():%Y%m%d-%H%M%S}.bak"
+    key = os.path.abspath(path)
+    if key in _V6_BACKED_UP:
+        # This process's first connect already migrated, backup first.
+        if _V6_BACKED_UP[key]:
+            print(f"backup: {_V6_BACKED_UP[key]}")
+    elif not args.no_backup and before != SCHEMA_VERSION:
+        # Named for the first schema the store lacks, by 5.x's own marker:
+        # no schema_version 5 yet -> pre-v5 (as 5.x named it), else pre-v6.
+        tag = "v5" if before not in (5, SCHEMA_VERSION) else f"v{SCHEMA_VERSION}"
+        bak = f"{path}.pre-{tag}-{datetime.datetime.now():%Y%m%d-%H%M%S}.bak"
         dst = sqlite3.connect(bak)
         src.backup(dst)
         dst.close()
+        _V6_BACKED_UP[key] = bak
         print(f"backup: {bak}")
+    elif args.no_backup:
+        _V6_BACKED_UP[key] = ""
     src.close()
     db = connect(path)
     db.executescript(SCHEMA)
     migrate(db)
     mode = db.execute("PRAGMA journal_mode").fetchone()[0]
-    state_set(db, "schema_version", 5)
+    state_set(db, "schema_version", SCHEMA_VERSION)
     if TAIL_CHECK and _tail_set_baseline(db):
         print("tail check: baseline set at the newest row")
-    if before != 5:
-        state_set(db, "upgraded", {"from": before or "4.x", "at": now_iso()})
+    if before != SCHEMA_VERSION:
+        state_set(db, "upgraded", {"from": before or "4.x", "to": SCHEMA_VERSION,
+                                   "at": now_iso()})
     n = db.execute("SELECT COUNT(*) FROM memory_item").fetchone()[0]
     db.commit()
     ok = db.execute("PRAGMA integrity_check").fetchone()[0]
@@ -2364,7 +2516,7 @@ def cmd_upgrade(args):
         print("removed stale sleep lock")
     done = replay_journal(path)
     print(f"upgrade: {path} rows={n} journal_mode={mode} integrity={ok} "
-          f"replayed={done} schema=5")
+          f"replayed={done} schema={SCHEMA_VERSION}")
     return 0 if ok == "ok" else 1
 
 
@@ -2395,7 +2547,7 @@ def cmd_health(args):
     """Read-only. One JSON object; exit 0 healthy, 1 if anything needs a look."""
     db = connect(args.db)
     q = lambda sql, *a: db.execute(sql, a).fetchone()[0]
-    raw_live = q("SELECT COUNT(*) FROM memory_item WHERE project != ? AND "
+    raw_live = q("SELECT COUNT(*) FROM memory_item WHERE project NOT IN (?, 'mirror') AND "
                  "status != 'rejected' AND superseded_by IS NULL", SEMANTIC_PROJECT)
     sel = argparse.Namespace(db=args.db, apply=False, min_age_hours=0.0,
                              min_salience=SLEEP_MIN_SALIENCE, distiller="",
@@ -2411,7 +2563,7 @@ def cmd_health(args):
               "WHERE t.status != 'rejected' AND p.status != 'rejected' "
               "AND p.superseded_by IS NULL")
     oldest = db.execute(
-        "SELECT MIN(learned_at) FROM memory_item WHERE project != ? AND "
+        "SELECT MIN(learned_at) FROM memory_item WHERE project NOT IN (?, 'mirror') AND "
         "status != 'rejected' AND superseded_by IS NULL",
         (SEMANTIC_PROJECT,)).fetchone()[0]
     db_ids = {r[0] for r in db.execute("SELECT id FROM memory_item")}
@@ -2451,6 +2603,14 @@ def cmd_health(args):
         "tail_check": TAIL_CHECK,
         "tail_last": state_get(db, "tail_last", {}),
         "tail_unacked": state_get(db, "tail_unacked", []) or [],
+        "pinned": q("SELECT COUNT(*) FROM memory_item WHERE pinned=1 AND "
+                    "status != 'rejected' AND superseded_by IS NULL"),
+        "mirror_present": q("SELECT COUNT(*) FROM memory_mirror WHERE present=1"),
+        "mirror_trimmed_kept": q("SELECT COUNT(*) FROM memory_mirror WHERE present=0"),
+        "attached": {p: {"warn": state_get(db, "v6_warn:" + p, None),
+                         **(state_get(db, "v6_last:" + p, {}) or {})}
+                     for p in (state_get(db, "v6_attach", {}) or {})},
+        "watched": sorted((state_get(db, "v6_watch", {}) or {}).keys()),
     }
     db.close()
     problems = []
@@ -2480,6 +2640,10 @@ def cmd_health(args):
         notes.append(f"tail check: {len(tu)} unacknowledged finding(s) since "
                      f"{tu[0].get('at', '?')[:19]} ({kinds}); nothing was repaired. "
                      "Look with `tail`, then `tail --ack`")
+    for p, a in report["attached"].items():
+        if a.get("warn"):
+            notes.append(f"attach: {a['warn']} memorykit markers in {p}; its block is "
+                         "not being written until the stray marker is fixed")
     report["notes"] = notes
     if not getattr(args, "pretty", False):
         report["tail_unacked"] = tu[-10:]
@@ -2587,13 +2751,13 @@ def _sleep(args):
     cutoff = (nowdt - datetime.timedelta(hours=args.min_age_hours)).isoformat()
     turns = db.execute(
         "SELECT * FROM memory_item WHERE status != 'rejected' AND "
-        "superseded_by IS NULL AND project != ? AND learned_at <= ? "
+        "superseded_by IS NULL AND project NOT IN (?, 'mirror') AND learned_at <= ? "
         "ORDER BY learned_at", (SEMANTIC_PROJECT, cutoff)).fetchall()
     if getattr(args, "settled_only", False):
         # One pass instead of a COUNT per turn: a turn is in the working
         # window if it is among the newest SETTLE_TURNS raw captures.
         stamps = [r[0] for r in db.execute(
-            "SELECT learned_at FROM memory_item WHERE project != ? "
+            "SELECT learned_at FROM memory_item WHERE project NOT IN (?, 'mirror') "
             "ORDER BY learned_at DESC LIMIT ?",
             (SEMANTIC_PROJECT, SETTLE_TURNS)).fetchall()]
         floor = stamps[-1] if len(stamps) >= SETTLE_TURNS else None
@@ -2611,6 +2775,8 @@ def _sleep(args):
         if limit and distilled + reused >= limit:
             break  # bounded: the rest waits for the next turn's upkeep
         md = json.loads(t["metadata"] or "{}")
+        if is_pinned(t):
+            continue  # v6: a pinned turn stays itself; never distilled or wiped
         if (t["salience"] < args.min_salience and not md.get("protected")
                 and md.get("hits", 0) < SLEEP_MIN_HITS):
             skipped += 1
@@ -2781,6 +2947,16 @@ def cmd_reindex(args):
                 md["reindexed"] = True
                 db.execute("UPDATE memory_item SET metadata=?, last_accessed_at=?"
                            " WHERE id=?", (json.dumps(md), rec["at"], rec["id"]))
+                if rec.get("pinned"):
+                    db.execute("UPDATE memory_item SET pinned=1 WHERE id=?", (rec["id"],))
+                mir = rec.get("mirror") or {}
+                if mir.get("path") and mir.get("hash"):
+                    md["mirror"] = mir
+                    db.execute("UPDATE memory_item SET metadata=?, source_present=1"
+                               " WHERE id=?", (json.dumps(md), rec["id"]))
+                    db.execute("INSERT OR REPLACE INTO memory_mirror VALUES "
+                               "(?, ?, ?, 1, ?, ?)", (mir["path"], mir["hash"],
+                                                      rec["id"], rec["at"], rec["at"]))
                 db.commit()
                 db.close()
             elif op == "supersede":
@@ -2843,6 +3019,32 @@ def cmd_reindex(args):
                 if rec["session"] not in ended:
                     ended.append(rec["session"])
                 state_set(db, "ended_sessions", ended)
+                db.commit()
+                db.close()
+            elif op in ("pin", "unpin"):
+                db = connect(args.db)
+                db.execute("UPDATE memory_item SET pinned=? WHERE id=?",
+                           (1 if op == "pin" else 0, rec["id"]))
+                db.commit()
+                db.close()
+            elif op == "mirror_state":
+                db = connect(args.db)
+                for flag, ids in ((0, rec.get("absent", [])), (1, rec.get("present", []))):
+                    for i in ids:
+                        db.execute("UPDATE memory_item SET source_present=? WHERE id=?", (flag, i))
+                        db.execute("UPDATE memory_mirror SET present=?, last_seen=? "
+                                   "WHERE item_id=?", (flag, rec.get("at"), i))
+                db.commit()
+                db.close()
+            elif op in ("attach", "detach", "watch", "unwatch"):
+                key = "v6_attach" if op in ("attach", "detach") else "v6_watch"
+                db = connect(args.db)
+                reg = state_get(db, key, {}) or {}
+                if op in ("attach", "watch"):
+                    reg[rec["path"]] = rec.get("cfg", {})
+                else:
+                    reg.pop(rec["path"], None)
+                state_set(db, key, reg)
                 db.commit()
                 db.close()
             elif op == "wipe":
@@ -3206,6 +3408,8 @@ def merge(db, keep, drops, at):
     for d in drops:
         if d == keep:
             raise ValueError("cannot merge an entry into itself")
+        if db.execute("SELECT 1 FROM memory_item WHERE id=? AND pinned=1", (d,)).fetchone():
+            raise ValueError(f"{short(d)} is pinned; unpin it or keep it instead")
         dmd = json.loads(db.execute("SELECT metadata FROM memory_item WHERE id=?",
                                     (d,)).fetchone()["metadata"] or "{}")
         merged.append({"id": d, "source": dmd.get("source", ""),
@@ -3336,12 +3540,12 @@ def cmd_quarantine(args):
     hood = neighborhood(db, root, args.degrees)
     plan, held = [], []
     for eid, (hop, pred) in sorted(hood.items(), key=lambda x: x[1][0]):
-        r = db.execute("SELECT status, salience, metadata FROM memory_item WHERE id=?",
-                       (eid,)).fetchone()
+        r = db.execute("SELECT status, salience, metadata, pinned, project "
+                       "FROM memory_item WHERE id=?", (eid,)).fetchone()
         if not r or r["status"] == "rejected":
             continue
         md = json.loads(r["metadata"] or "{}")
-        if hop and is_exempt(r, md):
+        if (hop and is_exempt(r, md)) or is_pinned(r):
             held.append((eid, hop, pred))
         else:
             plan.append((eid, hop, pred))
@@ -3423,6 +3627,725 @@ def cmd_doctor(args):
     for st, name, detail in res:
         print(f"{st:4} {name}: {detail}")
     return 1 if any(st == "FAIL" for st, _, _ in res) else 0
+
+
+# ------------------------------------------------- v6: primary memory
+#
+# 5.x returned recall on stdout and trusted the host to put it in front of
+# the model. Hosts that inject a FIXED list of files every turn (Tess: AGENTS,
+# SOUL, USER, MEMORY.md, ...) never saw it, so agents kept everything in
+# MEMORY.md and a reconciler trimmed it, pins included.
+#
+# v6 writes recall INTO a file the host already injects:
+#
+#   attach      registers a context file. Every pre-turn rewrites ONE managed
+#               block in it (between BLOCK_BEGIN and BLOCK_END): every pinned
+#               node, always, then the turn's recall within a char budget.
+#               Atomic (temp file + rename, mode and owner kept), never a
+#               byte outside the block, idempotent, re-created when someone
+#               deletes or truncates it, and no write at all when the markers
+#               are unbalanced in a way it cannot prove is its own remnant.
+#   pin         first-class pins (memory_item.pinned). Exempt from gc, dedup,
+#               merge and quarantine; only an explicit supersede retires one,
+#               and the correction inherits the pin.
+#   watch-file  mirrors a host memory file unit by unit (line or paragraph),
+#               keyed by content hash, every pre-turn. A unit the host trims
+#               keeps its node (source_present = 0) and stays recallable.
+#               memorykit never asks for, or does, truncation of host files.
+
+BLOCK_BEGIN = "<!-- memorykit:begin v6 -->"
+BLOCK_END = "<!-- memorykit:end -->"
+_BEGIN_RE = re.compile(rb"<!-- memorykit:begin[^>]*-->")
+_END_RE = re.compile(re.escape(BLOCK_END.encode()))
+ATTACH_BUDGET = int(os.environ.get("MEMORYKIT_ATTACH_BUDGET", "4000"))
+ATTACH_LINE_CHARS = int(os.environ.get("MEMORYKIT_ATTACH_LINE_CHARS", "300"))
+PIN_WARN_CHARS = int(os.environ.get("MEMORYKIT_PIN_WARN_CHARS", "8000"))
+_UNIT_LEAD = re.compile(r"^\s*(?:[-*+>]|\d+[.)]|#+)\s*")
+_SPEAKER_OF = {"user-said": "user", "tool-observed": "tool"}
+
+
+def _abs(path):
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def _sha1(s):
+    import hashlib
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()
+
+
+def _norm_unit(t):
+    return " ".join((t or "").split())
+
+
+def _flat(text):
+    """One line, and never a marker: rendered text cannot open or close a block.
+    A mirrored line's own list bullet is dropped (the block adds its own)."""
+    t = " ".join(_body(text).split()).replace("<!--", "&lt;!--")
+    return re.sub(r"^[-*+]\s+", "", t)
+
+
+def _cut(t, n):
+    if len(t) <= n:
+        return t
+    return t[:n].rsplit(" ", 1)[0] + "…"
+
+
+@contextlib.contextmanager
+def _file_lock(real):
+    """Serializes block writers on one host file across processes and DBs.
+    The lock file lives in the temp dir, never beside the host's files."""
+    import tempfile
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    lp = os.path.join(tempfile.gettempdir(), f"memorykit-attach-{_sha1(real)[:16]}.lock")
+    fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+# ------------------------------------------------- v6: watch-file (mirror)
+
+def _skip_spans(data):
+    """Byte spans that belong (or may belong) to memorykit's block, so ingest
+    never mirrors memorykit's own output back in (echo, failure mode 1)."""
+    b = list(_BEGIN_RE.finditer(data))
+    e = list(_END_RE.finditer(data))
+    if not b and not e:
+        return []
+    if len(b) == 1 and len(e) == 1 and b[0].start() < e[0].start():
+        return [(b[0].start(), e[0].end())]
+    if b and not e:
+        return [(b[0].start(), len(data))]
+    if e and not b:
+        return [(0, e[-1].end())]
+    lo = min(m.start() for m in b + e)
+    hi = max(m.end() for m in b + e)
+    if max(m.start() for m in b) > max(m.start() for m in e):
+        hi = len(data)
+    return [(lo, hi)]
+
+
+def file_units(data, unit="line"):
+    """{hash: unit text} for a host file, block skipped, in file order."""
+    for a, z in reversed(_skip_spans(data)):
+        data = data[:a] + b"\n" + data[z:]
+    text = data.decode("utf-8", errors="replace")
+    parts = re.split(r"\n[ \t]*\n", text) if unit == "paragraph" else text.splitlines()
+    out = {}
+    for p in parts:
+        n = _norm_unit(p)
+        if len(_UNIT_LEAD.sub("", n)) < 10:
+            continue  # blank, heading-only, too short to recall
+        if n.startswith("<!--") and n.endswith("-->"):
+            continue  # an HTML comment is markup, not memory
+        out.setdefault(_sha1(n)[:20], n)
+    return out
+
+
+def mirror_id(path, h):
+    return _sha1(f"mirror\0{path}\0{h}")[:24]
+
+
+def ingest_file(db_path, path, cfg):
+    """Mirror one watched file. New units become nodes (one transaction, one
+    batch embed, each logged so reindex rebuilds them); units gone from the
+    file are flagged source_present=0, never deleted; units back are flagged
+    1 again. Caller holds the writer lock. A missing file changes nothing."""
+    real = os.path.realpath(path)
+    try:
+        with open(real, "rb") as fh:
+            data = fh.read()
+    except FileNotFoundError:
+        return {"missing": True}
+    db = connect(db_path)
+    try:
+        last = state_get(db, "v6_block:" + path, "") or ""
+        echo = {_norm_unit(x) for x in last.splitlines() if len(_norm_unit(x)) > 12}
+        units = file_units(data, cfg.get("unit", "line"))
+        pat = re.compile(cfg["pin_pattern"]) if cfg.get("pin_pattern") else None
+        have = {r["hash"]: (r["item_id"], r["present"]) for r in db.execute(
+            "SELECT hash, item_id, present FROM memory_mirror WHERE path=?", (path,))}
+        at = now_iso()
+        # A NEW unit that is a line of memorykit's own last block (copied out
+        # of it by someone) is not mirrored: that would be memorykit's output
+        # coming back in as input. Known units (a pin line the host re-adds)
+        # are matched as usual.
+        new = [(h, t) for h, t in units.items() if h not in have and t not in echo]
+        gone = [h for h, (_, p) in have.items() if p and h not in units]
+        back = [h for h, (_, p) in have.items() if not p and h in units]
+        prov = cfg.get("provenance") or "agent-said"
+        mtype, conf = PROVENANCE[prov]
+        src = cfg.get("source") or "file:" + os.path.basename(path)
+        recs = []
+        vecs = embed_texts([t[:4000] for _, t in new]) if new else None
+        for k, (h, t) in enumerate(new):
+            eid = mirror_id(path, h)
+            pinned = 1 if pat and pat.search(t) else 0
+            sal = salience_heuristic(t)
+            md = {"provenance": prov, "captured_at": at, "turn": "",
+                  "salience_reason": "heuristic", "novelty": "mirror",
+                  "source": src, "protected": True,
+                  "mirror": {"path": path, "hash": h}}
+            cur = db.execute(
+                """INSERT OR IGNORE INTO memory_item
+                   (id, created, updated, project, session_key, type, content,
+                    salience, confidence, metadata, embedding, status,
+                    valid_from, learned_at, last_accessed_at, pinned, source_present)
+                   VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?, 1)""",
+                (eid, at, at, MIRROR_PROJECT, mtype, f"[turn provenance={prov}]\n{t}",
+                 sal, conf, json.dumps(md), json.dumps(vecs[k]) if vecs else None,
+                 at, at, at, pinned))
+            if cur.rowcount:
+                recs.append(({"op": "capture", "id": eid, "at": at,
+                              "speaker": _SPEAKER_OF.get(prov, "agent"),
+                              "provenance": prov, "text": t, "salience": sal,
+                              "salience_manual": False, "project": MIRROR_PROJECT,
+                              "session": "", "turn": "", "supersedes": [],
+                              "supersession_key": "", "parents": [], "protected": True,
+                              "novelty": "mirror", "source": src, "quote": {},
+                              "pinned": bool(pinned), "mirror": {"path": path, "hash": h}},
+                             f"[mirror {os.path.basename(path)}] {t}"))
+            else:
+                db.execute("UPDATE memory_item SET source_present=1 WHERE id=?", (eid,))
+            db.execute("INSERT OR REPLACE INTO memory_mirror VALUES (?, ?, ?, 1, ?, ?)",
+                       (path, h, eid, at, at))
+        for h in gone:
+            db.execute("UPDATE memory_mirror SET present=0, last_seen=? WHERE path=? AND hash=?",
+                       (at, path, h))
+            db.execute("UPDATE memory_item SET source_present=0 WHERE id=?", (have[h][0],))
+        for h in back:
+            db.execute("UPDATE memory_mirror SET present=1, last_seen=? WHERE path=? AND hash=?",
+                       (at, path, h))
+            db.execute("UPDATE memory_item SET source_present=1 WHERE id=?", (have[h][0],))
+        db.commit()
+    finally:
+        db.close()
+    for rec, disp in recs:
+        log_md(db_path, rec, disp)
+    if gone or back:
+        log_md(db_path, {"op": "mirror_state", "at": at, "path": path,
+                         "absent": [have[h][0] for h in gone],
+                         "present": [have[h][0] for h in back]},
+               f"mirror {os.path.basename(path)}: {len(gone)} trimmed by host (kept), "
+               f"{len(back)} back")
+    return {"new": len(new), "trimmed": len(gone), "back": len(back),
+            "units": len(units)}
+
+
+# ------------------------------------------------- v6: the managed block
+
+def _attached_paths(db):
+    return list((state_get(db, "v6_attach", {}) or {}).keys())
+
+
+def render_block(db, path, cfg, query):
+    """The block text for one attached file, and counts. Pure read: rendering
+    is not use, so it bumps no access stats (no echo reinforcement)."""
+    budget = int(cfg.get("budget") or ATTACH_BUDGET)
+    pins = db.execute(
+        "SELECT * FROM memory_item WHERE pinned=1 AND status != 'rejected' AND "
+        "superseded_by IS NULL ORDER BY learned_at, id").fetchall()
+    seen, pin_lines = set(), []
+    for r in pins:
+        t = _flat(r["content"])
+        if t and t not in seen:
+            seen.add(t)
+            pin_lines.append(f"- {t}")
+    skip = {r["id"] for r in pins}
+    att = _attached_paths(db)
+    if att:
+        q = ",".join("?" * len(att))
+        # Lines the host already injects (present in an attached file) are
+        # not worth a second copy; trimmed ones are exactly what to show.
+        skip |= {r[0] for r in db.execute(
+            f"SELECT item_id FROM memory_mirror WHERE present=1 AND path IN ({q})", att)}
+    query = (query or "").strip()
+    if query:
+        cands = [r for r, _, _ in search_rows(db, query, 60)]
+    else:
+        live = ("FROM memory_item WHERE status != 'rejected' AND superseded_by IS NULL "
+                "AND pinned=0")
+        top = db.execute(f"SELECT * {live} ORDER BY salience DESC, learned_at DESC, id "
+                         "LIMIT 60").fetchall()
+        new = db.execute(f"SELECT * {live} ORDER BY learned_at DESC, id LIMIT 60").fetchall()
+        cands, ids = [], set()
+        for pair in zip(top, new):
+            for r in pair:
+                if r["id"] not in ids:
+                    ids.add(r["id"])
+                    cands.append(r)
+    rec_lines, used = [], 0
+    for r in cands:
+        if r["id"] in skip:
+            continue
+        if query:
+            t = snippet(r["content"], query, ATTACH_LINE_CHARS).replace("<!--", "&lt;!--")
+            t = re.sub(r"^[-*+]\s+", "", " ".join(t.split()))
+        else:
+            t = _cut(_flat(r["content"]), ATTACH_LINE_CHARS)
+        if not t or t in seen:
+            continue
+        tag = short(r["id"])
+        if _col(r, "project") == MIRROR_PROJECT and _col(r, "source_present") == 0:
+            try:
+                mp = json.loads(r["metadata"] or "{}").get("mirror", {}).get("path", "")
+            except (ValueError, AttributeError):
+                mp = ""
+            tag += f", trimmed from {os.path.basename(mp) or 'host file'}"
+        line = f"- {t} [mk {tag}]"
+        if used + len(line) + 1 > budget:
+            continue  # a shorter hit further down may still fit
+        rec_lines.append(line)
+        used += len(line) + 1
+        seen.add(t)
+    head = "### Recall for this turn" if query else "### Core memory (no query this turn)"
+    parts = [BLOCK_BEGIN,
+             "<!-- memorykit rewrites this block every turn; edits inside it are "
+             "discarded. Pin a line with `memorykit pin`. -->",
+             "## Memory (memorykit)", "### Pinned"] + (pin_lines or ["- (none)"]) + \
+        [head] + (rec_lines or ["- (nothing relevant)"]) + [BLOCK_END]
+    pin_chars = sum(len(x) + 1 for x in pin_lines)
+    if pin_chars > PIN_WARN_CHARS:
+        print(f"memorykit: {len(pin_lines)} pins take {pin_chars} chars in "
+              f"{os.path.basename(path)} (pins are never cut)", file=sys.stderr)
+    return "\n".join(parts), {"pins": len(pin_lines), "recall": len(rec_lines),
+                              "recall_chars": used, "pin_chars": pin_chars}
+
+
+def splice_block(data, blk, position, last):
+    """New file bytes with `blk` as the one managed block, and what happened.
+    Returns (None, "unbalanced") when it cannot prove where its block is."""
+    if data is None:
+        return blk + b"\n", "created"
+    b = list(_BEGIN_RE.finditer(data))
+    e = list(_END_RE.finditer(data))
+    if len(b) == 1 and len(e) == 1 and b[0].start() < e[0].start():
+        return data[:b[0].start()] + blk + data[e[0].end():], "updated"
+    if not b and not e:
+        if position == "bottom":
+            sep = b"" if (not data or data.endswith(b"\n")) else b"\n"
+            return data + sep + blk + b"\n", "inserted"
+        return blk + b"\n" + data, "inserted"
+    lastb = (last or "").encode("utf-8")
+    if lastb and len(b) == 1 and not e:
+        rem = data[b[0].start():]
+        if (lastb + b"\n").startswith(rem):  # cut off at EOF inside our block
+            return data[:b[0].start()] + blk + b"\n", "repaired"
+    if lastb and len(e) == 1 and not b:
+        rem = data[:e[0].end()]
+        if lastb.endswith(rem):  # head trimmed into our block
+            return blk + data[e[0].end():], "repaired"
+    return None, "unbalanced"
+
+
+def _atomic_replace(real, data, st):
+    """Temp file in the same dir, fsync, keep mode and owner, rename, fsync
+    the dir. Returns "raced" (and writes nothing) if the file changed since
+    it was read, so a host write in that window is not overwritten."""
+    import stat as _stat
+    import tempfile
+    d = os.path.dirname(real) or "."
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(real) + ".mk-", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+            if st is not None:
+                os.fchmod(fh.fileno(), _stat.S_IMODE(st.st_mode))
+                try:
+                    os.fchown(fh.fileno(), st.st_uid, st.st_gid)
+                except PermissionError:
+                    pass  # not ours to give away; mode is still kept
+            else:
+                os.fchmod(fh.fileno(), 0o644)
+        try:
+            now = os.stat(real)
+        except FileNotFoundError:
+            now = None
+        if (st is None) != (now is None) or (st is not None and (
+                now.st_mtime_ns, now.st_size, now.st_ino) != (
+                st.st_mtime_ns, st.st_size, st.st_ino)):
+            os.unlink(tmp)
+            return "raced"
+        os.replace(tmp, real)
+        try:
+            dfd = os.open(d, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+        return "ok"
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def write_block(path, blk, position, last):
+    """Put `blk` (bytes) in the file at `path`. Status: created, inserted,
+    updated, repaired, unchanged, unbalanced, raced."""
+    real = os.path.realpath(path)
+    with _file_lock(real):
+        for _ in range(5):
+            try:
+                with open(real, "rb") as fh:
+                    st = os.fstat(fh.fileno())
+                    data = fh.read()
+            except FileNotFoundError:
+                st, data = None, None
+            new, status = splice_block(data, blk, position, last)
+            if new is None:
+                return status
+            if data is not None and new == data:
+                return "unchanged"
+            if _atomic_replace(real, new, st) == "ok":
+                return status
+            time.sleep(0.02)
+        return "raced"
+
+
+def remove_block(path):
+    """detach: take the block (and the one newline after it) out. Touches
+    nothing else; leaves an unbalanced file alone."""
+    real = os.path.realpath(path)
+    with _file_lock(real):
+        for _ in range(5):
+            try:
+                with open(real, "rb") as fh:
+                    st = os.fstat(fh.fileno())
+                    data = fh.read()
+            except FileNotFoundError:
+                return "missing"
+            b = list(_BEGIN_RE.finditer(data))
+            e = list(_END_RE.finditer(data))
+            if not b and not e:
+                return "absent"
+            if not (len(b) == 1 and len(e) == 1 and b[0].start() < e[0].start()):
+                return "unbalanced"
+            z = e[0].end()
+            if data[z:z + 1] == b"\n":
+                z += 1
+            if _atomic_replace(real, data[:b[0].start()] + data[z:], st) == "ok":
+                return "removed"
+            time.sleep(0.02)
+        return "raced"
+
+
+def _render_one(db_path, path, cfg, query):
+    db = connect(db_path)
+    try:
+        text, counts = render_block(db, path, cfg, query)
+        last = state_get(db, "v6_block:" + path, "")
+    finally:
+        db.close()
+    status = write_block(path, text.encode("utf-8"), cfg.get("position", "top"), last)
+    db = connect(db_path)
+    try:
+        warned = state_get(db, "v6_warn:" + path, None)
+        if status in ("unbalanced", "raced"):
+            if warned != status:
+                state_set(db, "v6_warn:" + path, status)
+                db.commit()
+                log_md(db_path, {"op": "attach_warn", "at": now_iso(), "path": path,
+                                 "status": status},
+                       f"attach: {status} markers in {path}; file left untouched")
+            print(f"memorykit: {status} memorykit markers in {path}; file left "
+                  "untouched (fix or remove the stray marker)", file=sys.stderr)
+        else:
+            state_set(db, "v6_block:" + path, text)
+            if warned:
+                state_set(db, "v6_warn:" + path, None)
+            state_set(db, "v6_last:" + path, {"at": now_iso(), "status": status, **counts})
+            db.commit()
+    finally:
+        db.close()
+    return status, counts
+
+
+def v6_turn(db_path, query, render=True):
+    """Ingest every watched file, then (render=True) rewrite every attached
+    file's block. Never raises: a memory problem must not cost the turn."""
+    out = {"ingest": {}, "render": {}}
+    try:
+        with writer_lock(db_path):
+            db = connect(db_path)
+            watches = state_get(db, "v6_watch", {}) or {}
+            attaches = state_get(db, "v6_attach", {}) or {}
+            db.close()
+            for p, cfg in watches.items():
+                try:
+                    out["ingest"][p] = ingest_file(db_path, p, cfg)
+                except Exception as e:
+                    print(f"memorykit: watch {p} skipped: {e}", file=sys.stderr)
+            if render:
+                for p, cfg in attaches.items():
+                    try:
+                        out["render"][p] = _render_one(db_path, p, cfg, query)
+                    except Exception as e:
+                        print(f"memorykit: attach {p} skipped: {e}", file=sys.stderr)
+    except Exception as e:
+        print(f"memorykit: v6 turn skipped: {e}", file=sys.stderr)
+    return out
+
+
+def pinned_lines(db_path):
+    db = connect(db_path)
+    try:
+        rows = db.execute("SELECT id, content FROM memory_item WHERE pinned=1 AND "
+                          "status != 'rejected' AND superseded_by IS NULL "
+                          "ORDER BY learned_at, id").fetchall()
+    finally:
+        db.close()
+    seen, out = set(), []
+    for r in rows:
+        t = _flat(r["content"])
+        if t not in seen:
+            seen.add(t)
+            out.append(f"pin {short(r['id'])} {t}")
+    return out
+
+
+# ------------------------------------------------- v6: commands
+
+def _set_reg(db_path, key, path, cfg, op):
+    db = connect(db_path)
+    reg = state_get(db, key, {}) or {}
+    if cfg is None:
+        existed = reg.pop(path, None) is not None
+    else:
+        existed = path in reg
+        reg[path] = cfg
+    state_set(db, key, reg)
+    if cfg is None and key == "v6_attach":
+        state_set(db, "v6_block:" + path, None)
+    db.commit()
+    db.close()
+    log_md(db_path, {"op": op, "at": now_iso(), "path": path,
+                     **({"cfg": cfg} if cfg is not None else {})}, f"{op} {path}")
+    return existed
+
+
+def _watch_cfg(args):
+    prov = getattr(args, "provenance", None) or "agent-said"
+    if prov not in PROVENANCE:
+        raise ValueError(f"unknown provenance {prov}")
+    pat = getattr(args, "pin_pattern", "") or ""
+    if pat:
+        re.compile(pat)
+    return {"unit": getattr(args, "unit", "line") or "line", "pin_pattern": pat,
+            "provenance": prov, "source": getattr(args, "source", "") or ""}
+
+
+def cmd_attach(args):
+    files = [_abs(f) for f in (args.context_file or [])]
+    if not files:
+        print("ERROR: give --context-file PATH (repeatable)", file=sys.stderr)
+        return 2
+    try:
+        wcfg = _watch_cfg(args) if args.ingest else None
+    except (ValueError, re.error) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    for f in files:
+        _set_reg(args.db, "v6_attach", f, {"position": args.position,
+                                            "budget": args.budget_chars}, "attach")
+        if wcfg:
+            _set_reg(args.db, "v6_watch", f, wcfg, "watch")
+    res = v6_turn(args.db, "")
+    for f in files:
+        st, c = res["render"].get(f, ("error", {}))
+        ing = res["ingest"].get(f)
+        print(f"attached {f} position={args.position} budget={args.budget_chars} "
+              f"block={st} pins={c.get('pins', 0)}"
+              + (f" mirrored={ing.get('units', 0)}" if ing else ""))
+    return 0
+
+
+def cmd_detach(args):
+    db = connect(args.db)
+    reg = state_get(db, "v6_attach", {}) or {}
+    db.close()
+    files = list(reg) if args.all else [_abs(f) for f in (args.context_file or [])]
+    if not files:
+        print("ERROR: give --context-file PATH or --all", file=sys.stderr)
+        return 2
+    rc = 0
+    for f in files:
+        st = remove_block(f)
+        if st in ("unbalanced", "raced"):
+            print(f"memorykit: {st} markers in {f}; block not removed (registration "
+                  "dropped anyway)", file=sys.stderr)
+            rc = 1
+        known = _set_reg(args.db, "v6_attach", f, None, "detach")
+        if args.unwatch:
+            _set_reg(args.db, "v6_watch", f, None, "unwatch")
+        print(f"detached {f} block={st}" + ("" if known else " (was not attached)"))
+    return rc
+
+
+def cmd_watch_file(args):
+    files = [_abs(f) for f in (args.file or [])]
+    if not files:
+        print("ERROR: give a file to watch", file=sys.stderr)
+        return 2
+    if args.stop:
+        for f in files:
+            known = _set_reg(args.db, "v6_watch", f, None, "unwatch")
+            print(f"unwatched {f}" + ("" if known else " (was not watched)")
+                  + "; its nodes are kept")
+        return 0
+    try:
+        cfg = _watch_cfg(args)
+    except (ValueError, re.error) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    for f in files:
+        _set_reg(args.db, "v6_watch", f, cfg, "watch")
+    res = v6_turn(args.db, "", render=False)
+    for f in files:
+        r = res["ingest"].get(f, {})
+        if r.get("missing"):
+            print(f"watching {f} (missing now; ingested when it appears)")
+        else:
+            print(f"watching {f} unit={cfg['unit']} units={r.get('units', 0)} "
+                  f"new={r.get('new', 0)} trimmed={r.get('trimmed', 0)}")
+    return 0
+
+
+def _pin_set(db_path, eid, on, why=""):
+    db = connect(db_path)
+    try:
+        r = db.execute("SELECT id, status, superseded_by, pinned FROM memory_item "
+                       "WHERE id=?", (eid,)).fetchone()
+        if not r:
+            raise ValueError(f"no entry {eid}")
+        if on and r["superseded_by"]:
+            raise ValueError(f"{short(eid)} was superseded by "
+                             f"{short(r['superseded_by'])}; pin that one")
+        at = now_iso()
+        restored = 0
+        if on and r["status"] == "rejected":
+            restored = restore(db, eid, at)  # a pin is a judgment to keep it
+        db.execute("UPDATE memory_item SET pinned=?, updated=? WHERE id=?",
+                   (1 if on else 0, at, eid))
+        db.commit()
+    finally:
+        db.close()
+    if restored:
+        log_md(db_path, {"op": "restore", "id": eid, "at": at}, f"restore {short(eid)}")
+    log_md(db_path, {"op": "pin" if on else "unpin", "id": eid, "at": at,
+                     **({"why": why} if why else {})},
+           f"{'pin' if on else 'unpin'} {short(eid)}")
+    return bool(r["pinned"]) != on
+
+
+def cmd_pin(args):
+    if args.list:
+        lines = pinned_lines(args.db)
+        print("\n".join(lines) if lines else "(no pins)")
+        return 0
+    try:
+        if args.text:
+            ns = argparse.Namespace(
+                db=args.db, speaker=args.speaker, text=args.text, session="", turn="",
+                provenance=None, salience=None, supersedes="", supersession_key="",
+                parent_ids="", check=False, project="turns", protected=False,
+                source=args.source, quote="", quote_source="", no_auto=True,
+                pinned=True)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cmd_capture(ns)
+            if rc:
+                return rc
+            m = re.search(r"(?:saved|exists) id=(\w+)", out.getvalue())
+            if not m:
+                print("ERROR: text too short to pin (10+ chars)", file=sys.stderr)
+                return 2
+            print(f"pinned {m.group(1)} (new entry)")
+            return 0
+        if not args.id:
+            print("ERROR: give an id or --text", file=sys.stderr)
+            return 2
+        changed = _pin_set(args.db, args.id, True)
+        print(f"pinned {short(args.id)}" + ("" if changed else " (already pinned)"))
+        return 0
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+
+def cmd_unpin(args):
+    try:
+        changed = _pin_set(args.db, args.id, False)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    print(f"unpinned {short(args.id)}" + ("" if changed else " (was not pinned)"))
+    return 0
+
+
+def cmd_install(args):
+    """One step to primary mode: create or upgrade the store, attach the
+    context file(s), mirror the memory file(s), then print the two calls the
+    host must make every turn."""
+    if not args.primary:
+        print("ERROR: only `install --primary` exists (see install.sh for the "
+              "program itself)", file=sys.stderr)
+        return 2
+    if not args.context_file:
+        print("ERROR: --primary needs --context-file PATH (a file the host "
+              "already injects every turn)", file=sys.stderr)
+        return 2
+    with contextlib.redirect_stdout(io.StringIO()) as o:
+        rc = cmd_upgrade(argparse.Namespace(db=args.db, no_backup=False))
+    print(o.getvalue().strip())
+    if rc:
+        return rc
+    watch = args.watch_file if args.watch_file is not None else list(args.context_file)
+    if watch:  # mirror first, so the first block already knows the file's lines
+        rc = cmd_watch_file(argparse.Namespace(
+            db=args.db, file=watch, stop=False, unit=args.unit,
+            pin_pattern=args.pin_pattern, provenance=None, source=""))
+        if rc:
+            return rc
+    rc = cmd_attach(argparse.Namespace(
+        db=args.db, context_file=args.context_file, position=args.position,
+        budget_chars=args.budget_chars, ingest=False))
+    if rc:
+        return rc
+    db = os.path.abspath(args.db)
+    mk = "memorykit"
+    print(f"""
+primary mode is set up for {db}. Every turn the host must make two calls:
+
+  1. BEFORE the model sees the turn (before the host reads its context files):
+       {mk} --db {db} pre-turn --pins --query "<the user's message>"
+     This rewrites the memorykit block in: {", ".join(_abs(f) for f in args.context_file)}
+     and prints pins + recall on stdout (use stdout if the host can inject it;
+     the file block is there either way).
+     Python: memorykit.pre_turn("{db}", user_message, pins=True)
+
+  2. AFTER the model answers:
+       printf '%s\\n' '{{"speaker":"user","text":"..."}}' '{{"speaker":"agent","text":"..."}}' \\
+         | {mk} --db {db} post-turn --jsonl
+     Python: memorykit.post_turn("{db}", [{{"speaker": "user", "text": ...}}, ...])
+
+  Pin what must always be in view:  {mk} --db {db} pin --text "..."  (or pin <id>)
+  Undo:                              {mk} --db {db} detach --all --unwatch
+""".rstrip())
+    return 0
 
 
 def main():
@@ -3553,7 +4476,66 @@ def main():
                    help="run a drift repair this turn (else every MEMORYKIT_REPAIR_EVERY turns; 0 = never)")
     p.add_argument("--no-tail", action="store_true",
                    help="skip the previous-turn tail check (for extra recall calls inside one turn)")
+    p.add_argument("--pins", action="store_true",
+                   help="v6: print every pinned entry ahead of the hits")
+    p.add_argument("--no-attach", action="store_true",
+                   help="v6: skip watch-file mirroring and the attached-file block rewrite")
     p.set_defaults(fn=cmd_pre_turn)
+
+    def _watch_opts(p):
+        p.add_argument("--unit", choices=["line", "paragraph"], default="line",
+                       help="what one mirrored node is (default: a line)")
+        p.add_argument("--pin-pattern", default="",
+                       help="regex: new units that match are pinned (e.g. '\\[PIN\\]')")
+        p.add_argument("--provenance", choices=list(PROVENANCE), default=None,
+                       help="provenance of mirrored lines (default agent-said)")
+        p.add_argument("--source", default="", help="source tag (default file:<name>)")
+
+    p = sub.add_parser("attach", help="v6: keep a managed memory block in a file the host injects")
+    p.add_argument("--context-file", action="append", required=True)
+    p.add_argument("--position", choices=["top", "bottom"], default="top")
+    p.add_argument("--budget-chars", type=int, default=ATTACH_BUDGET,
+                   help="cap on the recall part of the block (pins are never cut)")
+    p.add_argument("--ingest", action="store_true", help="also watch-file the same file")
+    _watch_opts(p)
+    p.set_defaults(fn=cmd_attach)
+
+    p = sub.add_parser("detach", help="v6: remove the managed block and the registration")
+    p.add_argument("--context-file", action="append")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--unwatch", action="store_true", help="also stop mirroring the file")
+    p.set_defaults(fn=cmd_detach)
+
+    p = sub.add_parser("watch-file", help="v6: mirror a host memory file, line by line")
+    p.add_argument("file", nargs="+")
+    p.add_argument("--stop", action="store_true", help="stop mirroring (nodes are kept)")
+    _watch_opts(p)
+    p.set_defaults(fn=cmd_watch_file)
+
+    p = sub.add_parser("pin", help="v6: always show an entry in the managed block")
+    p.add_argument("id", nargs="?", default="")
+    p.add_argument("--text", default="", help="capture this text as a new pinned entry")
+    p.add_argument("--speaker", default="agent", choices=list(SPEAKER_PROVENANCE))
+    p.add_argument("--source", default="")
+    p.add_argument("--list", action="store_true")
+    p.set_defaults(fn=cmd_pin)
+
+    p = sub.add_parser("unpin", help="v6: stop pinning an entry (it stays in memory)")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_unpin)
+
+    p = sub.add_parser("install", help="v6: `install --primary`: attach + watch in one step")
+    p.add_argument("--primary", action="store_true")
+    p.add_argument("--context-file", action="append", default=[])
+    p.add_argument("--watch-file", action="append", default=None,
+                   help="files to mirror (default: the context files)")
+    p.add_argument("--no-watch", dest="watch_file", action="store_const", const=[],
+                   help="attach only, mirror nothing")
+    p.add_argument("--position", choices=["top", "bottom"], default="top")
+    p.add_argument("--budget-chars", type=int, default=ATTACH_BUDGET)
+    p.add_argument("--unit", choices=["line", "paragraph"], default="line")
+    p.add_argument("--pin-pattern", default="")
+    p.set_defaults(fn=cmd_install)
 
     p = sub.add_parser("tail", help="next-turn tail check: state and unacknowledged findings")
     p.add_argument("--ack", action="store_true", help="acknowledge (clear) the findings; logged")
@@ -3635,10 +4617,10 @@ def main():
 
     args = ap.parse_args()
     if args.cmd not in ("init", "reindex", "doctor", "version", "upgrade",
-                        "pre-turn", "post-turn") and not os.path.exists(args.db):
+                        "pre-turn", "post-turn", "install") and not os.path.exists(args.db):
         print(f"no database at {args.db} — run `init` first", file=sys.stderr)
         return 1
-    if not _REPLAYING and os.path.exists(args.db):
+    if not _REPLAYING and os.path.exists(args.db) and args.cmd not in ("upgrade", "install"):
         try:
             _expand_ids(args)
         except ValueError as e:

@@ -499,3 +499,55 @@ fixed at ingest, by splitting posts, than in ranking.
 - No hard deletes by automation.
 - No capture of credentials, codes, key material, or private
   identifiers — the capture path is not a vault.
+
+## Primary mode (6.0)
+
+**Problem (measured 2026-12-02).** Hosts that inject a fixed list of files
+every turn never showed pre-turn's stdout to the model. Agents captured into
+memorykit but recalled only what sat in MEMORY.md, so MEMORY.md grew (77 KB in
+one case), an hourly reconciler trimmed it, the agent's pins went with the
+trim, and a guard script re-added them: a loop with no fixed point.
+
+**Decision: write recall into a file the host already injects.** One managed
+block per attached file. Why each rule holds:
+
+- *Only between the markers, atomically.* The host owns the file. memorykit
+  writes a temp file in the same directory and renames it (mode and owner
+  copied, dir fsynced), and only after checking the file did not change since
+  it was read (else it re-reads and retries), under a per-file flock in the temp
+  dir so two DBs or processes never interleave. Bytes outside the block are
+  copied verbatim; tests compare their sha256.
+- *Idempotent.* Identical output is not written (no mtime churn, no inode
+  change), so a host that caches its prompt is not invalidated for nothing.
+  The block carries no timestamp for the same reason.
+- *Self-healing, but only on proof.* A deleted block is re-inserted. A block
+  whose head or tail was cut is replaced only when the remnant is a prefix or
+  suffix of the last block memorykit wrote (kept in state). Anything else that
+  looks like a stray marker may be the host's text: memorykit does not guess,
+  writes nothing, logs one `attach_warn`, and says so in `health`.
+- *Rendering is not use.* Building the block bumps no access stats and no hit
+  counts; otherwise being pinned or shown would keep an entry alive by itself
+  (echo reinforcement, failure mode 2).
+- *Budget the part that competes.* Pins are never cut (a pin that can be cut is
+  not a pin); `--budget-chars` caps the recall part. Lines still present in an
+  attached file and pins are skipped in recall: the model already sees them.
+
+**Pins** are a column, not metadata, so every retirement path can check them
+cheaply: gc and cascade (`is_exempt`), dedup (`dedup_rank` keeps the pinned
+copy; two pinned copies are both kept), `merge` (refused), `quarantine` (held,
+hop 0 included), sleep (a pinned raw turn is never distilled or wiped), and a
+last guard in `tombstone` itself. The one way out is an explicit correction:
+`--supersedes` / `supersede` retire the pin and the correction inherits it.
+
+**Mirror.** A host memory file is the agent's own curated memory, so each unit
+(line or paragraph) becomes a node in project `mirror`, id derived from (path,
+content hash): re-ingesting is idempotent and an edited line is a new node
+beside the old one (memorykit cannot tell an edit from a delete, so it keeps
+both). A unit that disappears is flagged `source_present = 0` and never
+deleted; mirror rows are protected (no gc, never the dedup drop) and are not
+raw turns (not distilled, not counted toward settling). Ingest skips the
+managed block, and a NEW unit equal to a line of the last block is not
+mirrored, so memorykit's output never comes back as its input (failure mode
+1). Ingest is one transaction with one batch embed, and each new row is logged
+as a capture, so `reindex` rebuilds pins, mirror rows and present flags from
+markdown like everything else.

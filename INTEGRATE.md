@@ -1,4 +1,4 @@
-# memorykit 5.0: integration brief (read this first)
+# memorykit 6.0: integration brief (read this first)
 
 This file is for whoever (human or AI) is wiring memorykit into an agent,
 CLI, chatbot, or VM. README.md is the command reference; DESIGN.md explains
@@ -61,6 +61,48 @@ Maintenance runs a bounded slice inside every post-turn (MEMORYKIT_AUTO=1,
 the default). Manual audits, dry-run by default: `gc`, `dedup`,
 `quarantine --scan`, `correlate --markdown MEMORY.md`, `health`.
 
+## Primary mode (6.0): make recall reach the model
+
+Recall only helps if it is in the model's context. Pick the recipe that matches
+how your host builds context.
+
+### Recipe A: host injects a FIXED list of files (Tess-style)
+The runtime loads AGENTS.md, SOUL.md, USER.md, MEMORY.md, ... every turn and
+ignores anything printed by a hook.
+
+1. Once: `memorykit --db DB install --primary --context-file /path/MEMORY.md --pin-pattern '\[PIN\]'`
+   (MEMORY.md is attached AND mirrored; lines matching the pattern become pins.)
+2. Every turn, BEFORE the runtime reads its files:
+   `memorykit --db DB pre-turn --query "<user message>"`
+   (Python: `memorykit.pre_turn(DB, user_message)`; a runtime that already calls
+   pre_turn needs no change: attached files are rewritten inside that call.)
+   If the runtime reads its files before the hook, the block lags one turn
+   (pins are still there; the recall part is the previous turn's).
+3. Every turn, after the answer: `post-turn --jsonl` as above.
+4. Pins go in memorykit (`pin --text`, `pin <id>`, or a `[PIN]` line in
+   MEMORY.md), not in a guard script. Retire the hourly guard that re-adds pins:
+   the block brings them back every turn, so a reconciler trimming MEMORY.md
+   (block included) is harmless, and every line it trims stays recallable.
+5. A reconciler must leave the markers balanced or delete the whole block; a
+   stray single marker makes memorykit stop writing that file (logged, in health).
+
+### Recipe B: host runs a shell call and reads stdout (Hark-style)
+No runtime hook; the agent (or its wrapper) runs a command every turn.
+
+1. Once: `memorykit --db DB install --primary --context-file /path/memory-notes.md --no-watch`
+   (or attach a file the agent reads anyway; `--watch-file` its memory files).
+2. Every turn, first thing: `memorykit --db DB pre-turn --pins --query "<user message>"`
+   and put stdout in context: pins first, then the hits, one terse line each.
+3. Every turn, last thing: `post-turn --jsonl`, both sides of the turn.
+
+### Rules for both
+- One DB per attached file (one block per file). Several files per DB are fine.
+- memorykit never deletes or truncates host files. It writes only between its
+  markers, and only with the file's own mode and owner.
+- The block is rewritten atomically by rename: a host that holds the file open
+  across turns, or a hardlink to it, keeps the old copy. Re-open by path.
+- `detach --all --unwatch` undoes it all (mirrored nodes stay in memory).
+
 ## Host-specific notes
 - Python host: `import memorykit` works, but the CLI is the stable
   interface; prefer `subprocess.run(["memorykit", ...], capture_output=True)`.
@@ -83,10 +125,11 @@ the default). Manual audits, dry-run by default: `gc`, `dedup`,
 ## Verify
 `python3 test_memorykit.py` runs the suite in vector mode (if fastembed is
 installed) then keyword mode; `python3 test_v5.py` runs the per-turn,
-crash and upgrade checks.
+crash and upgrade checks; `python3 test_v6.py` runs the primary-mode checks
+(attach, pins, watch-file, 5.0.8 upgrade, concurrency, a 77 KB end-to-end).
 
 ## Files
 memorykit.py (engine) · schema.sql · config.example.json · install.sh ·
 uninstall.sh · pyproject.toml · test_memorykit.py · templates/ ·
-test_v5.py · adapters/ · README.md · DESIGN.md · INTEGRATE.md (this file) ·
+test_v5.py · test_v6.py · adapters/ · README.md · DESIGN.md · INTEGRATE.md (this file) ·
 UPGRADE.md · CHANGELOG.md · LICENSE

@@ -22,7 +22,9 @@ CREATE TABLE IF NOT EXISTS memory_item (
     valid_from       TEXT NOT NULL,
     valid_to         TEXT,
     learned_at       TEXT NOT NULL,
-    last_accessed_at TEXT NOT NULL
+    last_accessed_at TEXT NOT NULL,
+    pinned           INTEGER NOT NULL DEFAULT 0, -- v6: 1 = always rendered, exempt from gc/dedup/merge/quarantine
+    source_present   INTEGER                     -- v6 mirror rows: 1 = line still in its host file, 0 = trimmed; NULL = not a mirror
 );
 
 CREATE INDEX IF NOT EXISTS idx_item_project ON memory_item (project);
@@ -58,3 +60,16 @@ CREATE TABLE IF NOT EXISTS memory_feedback (
 );
 
 CREATE INDEX IF NOT EXISTS idx_feedback_memory ON memory_feedback (memory_id);
+
+-- v6: host memory files mirrored line by line (`watch-file`). One row per
+-- (file, content hash). Rows are never deleted: a line the host trims keeps
+-- its node, flagged present = 0, and stays recallable.
+CREATE TABLE IF NOT EXISTS memory_mirror (
+    path       TEXT NOT NULL,              -- absolute path of the host file
+    hash       TEXT NOT NULL,              -- sha1 of the whitespace-normalized unit
+    item_id    TEXT NOT NULL,              -- memory_item.id of the node
+    present    INTEGER NOT NULL DEFAULT 1, -- 1 = in the file at the last pre-turn
+    first_seen TEXT NOT NULL,
+    last_seen  TEXT NOT NULL,
+    PRIMARY KEY (path, hash)
+);
