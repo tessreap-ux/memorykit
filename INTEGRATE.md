@@ -66,12 +66,13 @@ the default). Manual audits, dry-run by default: `gc`, `dedup`,
 Recall only helps if it is in the model's context. Pick the recipe that matches
 how your host builds context.
 
-### Recipe A: host injects a FIXED list of files (Tess-style)
-The runtime loads AGENTS.md, SOUL.md, USER.md, MEMORY.md, ... every turn and
-ignores anything printed by a hook.
+### Recipe A: host injects a FIXED list of context files
+The runtime loads a fixed set of files every turn (e.g. AGENTS.md, CLAUDE.md,
+MEMORY.md) and ignores anything printed by a hook. A host-side compactor may
+trim those files when they grow.
 
-1. Once: `memorykit --db DB install --primary --context-file /path/MEMORY.md --pin-pattern '\[PIN\]'`
-   (MEMORY.md is attached AND mirrored; lines matching the pattern become pins.)
+1. Once: `memorykit --db DB install --primary --context-file /path/MEMORY.md`
+   (MEMORY.md is attached AND mirrored, line by line.)
 2. Every turn, BEFORE the runtime reads its files:
    `memorykit --db DB pre-turn --query "<user message>"`
    (Python: `memorykit.pre_turn(DB, user_message)`; a runtime that already calls
@@ -79,11 +80,11 @@ ignores anything printed by a hook.
    If the runtime reads its files before the hook, the block lags one turn
    (pins are still there; the recall part is the previous turn's).
 3. Every turn, after the answer: `post-turn --jsonl` as above.
-4. Pins go in memorykit (`pin --text`, `pin <id>`, or a `[PIN]` line in
-   MEMORY.md), not in a guard script. Retire the hourly guard that re-adds pins:
-   the block brings them back every turn, so a reconciler trimming MEMORY.md
-   (block included) is harmless, and every line it trims stays recallable.
-5. A reconciler must leave the markers balanced or delete the whole block; a
+4. Pins go in memorykit (`pin --text "..."` or `pin <id>`). The block shows
+   them every turn, so a compactor trimming MEMORY.md (block included) is
+   harmless, and every line it trims stays recallable. Optional: if your host
+   marks pins inside the file, run `adapters/pin_marker.py` before each turn.
+5. A compactor must leave the markers balanced or delete the whole block; a
    stray single marker makes memorykit stop writing that file (logged, in health).
 
 ### Recipe B: host runs a shell call and reads stdout (Hark-style)

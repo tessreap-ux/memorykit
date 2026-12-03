@@ -505,8 +505,8 @@ fixed at ingest, by splitting posts, than in ranking.
 **Problem (measured 2026-12-02).** Hosts that inject a fixed list of files
 every turn never showed pre-turn's stdout to the model. Agents captured into
 memorykit but recalled only what sat in MEMORY.md, so MEMORY.md grew (77 KB in
-one case), an hourly reconciler trimmed it, the agent's pins went with the
-trim, and a guard script re-added them: a loop with no fixed point.
+one case), a host-side compactor trimmed it, and the lines the agent most
+wanted in view went with the trim.
 
 **Decision: write recall into a file the host already injects.** One managed
 block per attached file. Why each rule holds:

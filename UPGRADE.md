@@ -1,3 +1,18 @@
+# Updating memorykit in place (6.0.0 -> 6.1.0)
+
+No schema change and no migration: replace the engine file
+(`<prefix>/lib/memorykit.py` for an install.sh install) and you are done.
+
+- If you used `--pin-pattern`: core no longer auto-pins marked lines. Run
+  `adapters/pin_marker.py --db <db> --file <file> [--pattern RE]` instead, from
+  your pre-turn wrapper or cron (it is idempotent; `--dry-run` shows what it
+  would pin). Existing pins are kept, including every line 6.0.0 auto-pinned.
+- The stored pattern is ignored with one stderr warning per run. To clear the
+  warning, re-register the file: `memorykit --db <db> watch-file <file>`.
+- `attach` / `watch-file` / `install` given `--pin-pattern` now exit 2 with a
+  message; drop the flag from scripts.
+- Rollback: put the 6.0.0 `memorykit.py` back. The store is unchanged.
+
 # Updating memorykit in place (5.0.8 -> 6.0.0)
 
 Your data stays where it is. Nothing is exported, moved, or re-imported, and

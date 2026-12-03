@@ -9,7 +9,7 @@
 #   sh install.sh --no-model      # skip the model download (fetch later: memorykit doctor --fetch-model)
 #   sh install.sh --yes           # install missing system packages without asking
 #   sh install.sh --prefix DIR --bin-dir DIR --model-dir DIR
-#   sh install.sh --primary --db DB --context-file FILE [--context-file FILE2] [--pin-pattern RE]
+#   sh install.sh --primary --db DB --context-file FILE [--context-file FILE2]
 #                                 # 6.0: then attach + mirror FILE and print the per-turn calls
 #
 # Never touches any memory.db or memory-log. Uninstall: sh uninstall.sh
@@ -22,7 +22,9 @@ while [ $# -gt 0 ]; do
     --yes|-y) YES=1;; --keyword-only) KW=1;; --no-model) NOMODEL=1;;
     --prefix) PREFIX=$2; shift;; --bin-dir) BIN=$2; shift;; --model-dir) MODELS=$2; shift;;
     --primary) PRIMARY=1;; --db) PDB=$2; shift;;
-    --context-file|--watch-file|--pin-pattern|--position|--budget-chars|--unit)
+    --pin-pattern)
+      echo "--pin-pattern was removed in 6.1.0; marker auto-pinning is the optional adapters/pin_marker.py" >&2; exit 2;;
+    --context-file|--watch-file|--position|--budget-chars|--unit)
       q=$(printf '%s' "$2" | sed "s/'/'\\\\''/g"); PARGS="$PARGS $1 '$q'"; shift;;
     --no-watch) PARGS="$PARGS --no-watch";;
     -h|--help) sed -n '2,17p' "$0"; exit 0;;

@@ -44,12 +44,15 @@ Usage:
   python3 memorykit.py sleep [--apply] [--min-age-hours H] [--distiller CMD]
   python3 memorykit.py end-session --session S
   python3 memorykit.py health
-  python3 memorykit.py install --primary --context-file MEMORY.md [--pin-pattern RE]
+  python3 memorykit.py install --primary --context-file MEMORY.md
   python3 memorykit.py attach --context-file F [--position top|bottom]
       [--budget-chars N] [--ingest]       # v6: managed block in a host file
   python3 memorykit.py detach --context-file F | --all [--unwatch]
   python3 memorykit.py watch-file F [--unit line|paragraph] [--stop]
   python3 memorykit.py pin ID | --text "..." | --list ;  unpin ID
+
+Marker-based auto-pinning (pin every line that matches a regex) is not in
+core since 6.1.0; it is the optional adapters/pin_marker.py.
 
 Every capture and state change is also appended to ./memory-log/YYYY-MM-DD.md
 (override with MEMORYKIT_MD_DIR), which is what `reindex` rebuilds from.
@@ -79,7 +82,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "6.0.0"
+VERSION = "6.1.0"
 SCHEMA_VERSION = 6
 
 # Provenance -> (entry type, default confidence). Agent-originated content
@@ -3632,9 +3635,10 @@ def cmd_doctor(args):
 # ------------------------------------------------- v6: primary memory
 #
 # 5.x returned recall on stdout and trusted the host to put it in front of
-# the model. Hosts that inject a FIXED list of files every turn (Tess: AGENTS,
-# SOUL, USER, MEMORY.md, ...) never saw it, so agents kept everything in
-# MEMORY.md and a reconciler trimmed it, pins included.
+# the model. Hosts that inject a FIXED list of files every turn (AGENTS.md,
+# CLAUDE.md, MEMORY.md, ...) never saw it, so agents kept everything in
+# MEMORY.md and a host-side compactor trimmed it, the lines they most wanted
+# in view included.
 #
 # v6 writes recall INTO a file the host already injects:
 #
@@ -3771,7 +3775,6 @@ def ingest_file(db_path, path, cfg):
         last = state_get(db, "v6_block:" + path, "") or ""
         echo = {_norm_unit(x) for x in last.splitlines() if len(_norm_unit(x)) > 12}
         units = file_units(data, cfg.get("unit", "line"))
-        pat = re.compile(cfg["pin_pattern"]) if cfg.get("pin_pattern") else None
         have = {r["hash"]: (r["item_id"], r["present"]) for r in db.execute(
             "SELECT hash, item_id, present FROM memory_mirror WHERE path=?", (path,))}
         at = now_iso()
@@ -3789,7 +3792,6 @@ def ingest_file(db_path, path, cfg):
         vecs = embed_texts([t[:4000] for _, t in new]) if new else None
         for k, (h, t) in enumerate(new):
             eid = mirror_id(path, h)
-            pinned = 1 if pat and pat.search(t) else 0
             sal = salience_heuristic(t)
             md = {"provenance": prov, "captured_at": at, "turn": "",
                   "salience_reason": "heuristic", "novelty": "mirror",
@@ -3803,7 +3805,7 @@ def ingest_file(db_path, path, cfg):
                    VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?, 1)""",
                 (eid, at, at, MIRROR_PROJECT, mtype, f"[turn provenance={prov}]\n{t}",
                  sal, conf, json.dumps(md), json.dumps(vecs[k]) if vecs else None,
-                 at, at, at, pinned))
+                 at, at, at, 0))
             if cur.rowcount:
                 recs.append(({"op": "capture", "id": eid, "at": at,
                               "speaker": _SPEAKER_OF.get(prov, "agent"),
@@ -3812,7 +3814,7 @@ def ingest_file(db_path, path, cfg):
                               "session": "", "turn": "", "supersedes": [],
                               "supersession_key": "", "parents": [], "protected": True,
                               "novelty": "mirror", "source": src, "quote": {},
-                              "pinned": bool(pinned), "mirror": {"path": path, "hash": h}},
+                              "pinned": False, "mirror": {"path": path, "hash": h}},
                              f"[mirror {os.path.basename(path)}] {t}"))
             else:
                 db.execute("UPDATE memory_item SET source_present=1 WHERE id=?", (eid,))
@@ -4074,6 +4076,26 @@ def _render_one(db_path, path, cfg, query):
     return status, counts
 
 
+PIN_PATTERN_GONE = ("--pin-pattern was removed in memorykit 6.1.0; marker-based "
+                    "auto-pinning is now the optional adapters/pin_marker.py "
+                    "(run it from the host's pre-turn wrapper or cron). "
+                    "`pin --text` / `pin ID` pin entries directly.")
+_pin_pattern_warned = False
+
+
+def _warn_pin_pattern(watches):
+    """A 6.0.0 store may carry pin_pattern in a watch config. It is ignored
+    (pins it already made stay pinned); say so once per run."""
+    global _pin_pattern_warned
+    old = sorted(p for p, c in watches.items() if isinstance(c, dict) and c.get("pin_pattern"))
+    if old and not _pin_pattern_warned:
+        _pin_pattern_warned = True
+        print(f"memorykit: warning: ignoring pin_pattern stored for {', '.join(old)} "
+              "(removed in 6.1.0; existing pins are kept). For marker auto-pinning "
+              "use adapters/pin_marker.py; re-run `watch-file FILE` to clear this "
+              "warning.", file=sys.stderr)
+
+
 def v6_turn(db_path, query, render=True):
     """Ingest every watched file, then (render=True) rewrite every attached
     file's block. Never raises: a memory problem must not cost the turn."""
@@ -4084,6 +4106,7 @@ def v6_turn(db_path, query, render=True):
             watches = state_get(db, "v6_watch", {}) or {}
             attaches = state_get(db, "v6_attach", {}) or {}
             db.close()
+            _warn_pin_pattern(watches)
             for p, cfg in watches.items():
                 try:
                     out["ingest"][p] = ingest_file(db_path, p, cfg)
@@ -4141,14 +4164,14 @@ def _watch_cfg(args):
     prov = getattr(args, "provenance", None) or "agent-said"
     if prov not in PROVENANCE:
         raise ValueError(f"unknown provenance {prov}")
-    pat = getattr(args, "pin_pattern", "") or ""
-    if pat:
-        re.compile(pat)
-    return {"unit": getattr(args, "unit", "line") or "line", "pin_pattern": pat,
+    return {"unit": getattr(args, "unit", "line") or "line",
             "provenance": prov, "source": getattr(args, "source", "") or ""}
 
 
 def cmd_attach(args):
+    if getattr(args, "pin_pattern", None) is not None:
+        print(f"ERROR: {PIN_PATTERN_GONE}", file=sys.stderr)
+        return 2
     files = [_abs(f) for f in (args.context_file or [])]
     if not files:
         print("ERROR: give --context-file PATH (repeatable)", file=sys.stderr)
@@ -4196,6 +4219,9 @@ def cmd_detach(args):
 
 
 def cmd_watch_file(args):
+    if getattr(args, "pin_pattern", None) is not None:
+        print(f"ERROR: {PIN_PATTERN_GONE}", file=sys.stderr)
+        return 2
     files = [_abs(f) for f in (args.file or [])]
     if not files:
         print("ERROR: give a file to watch", file=sys.stderr)
@@ -4300,6 +4326,9 @@ def cmd_install(args):
     """One step to primary mode: create or upgrade the store, attach the
     context file(s), mirror the memory file(s), then print the two calls the
     host must make every turn."""
+    if getattr(args, "pin_pattern", None) is not None:
+        print(f"ERROR: {PIN_PATTERN_GONE}", file=sys.stderr)
+        return 2
     if not args.primary:
         print("ERROR: only `install --primary` exists (see install.sh for the "
               "program itself)", file=sys.stderr)
@@ -4317,7 +4346,7 @@ def cmd_install(args):
     if watch:  # mirror first, so the first block already knows the file's lines
         rc = cmd_watch_file(argparse.Namespace(
             db=args.db, file=watch, stop=False, unit=args.unit,
-            pin_pattern=args.pin_pattern, provenance=None, source=""))
+            provenance=None, source=""))
         if rc:
             return rc
     rc = cmd_attach(argparse.Namespace(
@@ -4485,8 +4514,7 @@ def main():
     def _watch_opts(p):
         p.add_argument("--unit", choices=["line", "paragraph"], default="line",
                        help="what one mirrored node is (default: a line)")
-        p.add_argument("--pin-pattern", default="",
-                       help="regex: new units that match are pinned (e.g. '\\[PIN\\]')")
+        p.add_argument("--pin-pattern", default=None, help=argparse.SUPPRESS)  # removed in 6.1.0
         p.add_argument("--provenance", choices=list(PROVENANCE), default=None,
                        help="provenance of mirrored lines (default agent-said)")
         p.add_argument("--source", default="", help="source tag (default file:<name>)")
@@ -4534,7 +4562,7 @@ def main():
     p.add_argument("--position", choices=["top", "bottom"], default="top")
     p.add_argument("--budget-chars", type=int, default=ATTACH_BUDGET)
     p.add_argument("--unit", choices=["line", "paragraph"], default="line")
-    p.add_argument("--pin-pattern", default="")
+    p.add_argument("--pin-pattern", default=None, help=argparse.SUPPRESS)  # removed in 6.1.0
     p.set_defaults(fn=cmd_install)
 
     p = sub.add_parser("tail", help="next-turn tail check: state and unacknowledged findings")
