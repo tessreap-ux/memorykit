@@ -1,5 +1,53 @@
 # Changelog
 
+## 6.0.0
+
+Major: memorykit can now be the agent's PRIMARY memory, not a side store. Measured
+on 2026-12-02: agents captured into memorykit but never recalled from it in-turn,
+because hosts that inject a fixed file list never showed pre-turn's stdout, and a
+reconciler trimming MEMORY.md kept deleting the agent's pins.
+
+- `attach --context-file F [--position top|bottom] [--budget-chars N] [--ingest]`
+  registers files the host already injects (stored in the DB state and the markdown
+  log). Every pre-turn rewrites one managed block, `<!-- memorykit:begin v6 -->` ..
+  `<!-- memorykit:end -->`, holding every pinned entry and the turn's recall within
+  the budget (no query: pins plus the highest-salience and newest entries). Atomic
+  (temp file + rename in the same dir, mode and owner kept, dir fsync), no byte outside
+  the block changes, no write when nothing changed, retried when the file changed
+  while it was being written, per-file lock across processes and DBs. A deleted block
+  is re-created; a head or tail truncation into the block is repaired when the remnant
+  provably matches the last block written; any other unbalanced marker leaves the file
+  untouched, logs one `attach_warn` record, warns on stderr, and shows in `health`.
+  `detach` removes the block (and the newline after it) and the registration.
+- Pins: `pin <id>`, `pin --text`, `pin --list`, `unpin <id>`; new column
+  `memory_item.pinned`. Exempt from gc, dedup removal (the pinned copy is always the
+  one kept; two pinned copies are both kept), `merge` (refused), `quarantine` (held,
+  hop 0 included), cascade, and sleep's distill-and-wipe. An explicit supersede
+  retires a pin and the correction inherits it. Pin/unpin are logged and replayed
+  by `reindex`.
+- Mirror: `watch-file F [--unit line|paragraph] [--pin-pattern RE]` (or
+  `attach --ingest`) mirrors a host file every pre-turn into project `mirror`, keyed by
+  content hash (new table `memory_mirror`, new column `memory_item.source_present`).
+  Units the host trims keep their node, flagged `source_present=0`, and stay
+  recallable; the block labels them "trimmed from F". The managed block is never
+  mirrored, and a block line copied into the body is not ingested as new (no echo).
+  Mirrored rows are exempt from gc and dedup removal and are not distilled by sleep.
+- `install --primary --context-file F [--watch-file W | --no-watch] [--pin-pattern RE]`:
+  upgrade or create, watch, attach, then print exactly what the host calls each turn.
+  install.sh passes `--primary --db --context-file` through.
+- `pre-turn --pins` prints pins ahead of the hits; `--no-attach` skips mirror and block
+  writes. Python: `pre_turn(db, q, pins=True, attach=True)`. Without attachments,
+  pre-turn output is unchanged from 5.0.8.
+- Schema 6, additive: `upgrade` backs up first (`<db>.pre-v6-<ts>.bak`; a store 5.x
+  would still have called pre-v5 keeps that name), adds `pinned`, `source_present`,
+  `memory_mirror`, sets `schema_version` 6. Any other first contact by 6.x code with a
+  5.x store also backs up before adding the columns.
+- `health` gains `pinned`, `mirror_present`, `mirror_trimmed_kept`, `attached`,
+  `watched`, and a note for an attached file with unbalanced markers.
+- Tests: new test_v6.py (attach/outside bytes, recreate, unbalanced, pins vs
+  gc/dedup/merge/quarantine/sleep/supersede, watch-file, reindex, 5.0.8 upgrade, budget,
+  concurrency, and a 77 KB end-to-end reconciler scenario). All 5.0.8 tests unchanged.
+
 ## 5.0.8
 
 One fix found by an outside audit of 5.0.7. Nothing else changed.

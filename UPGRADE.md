@@ -1,3 +1,35 @@
+# Updating memorykit in place (5.0.8 -> 6.0.0)
+
+Your data stays where it is. Nothing is exported, moved, or re-imported, and
+6.0 changes nothing for a host that does not opt in: with no `attach` or
+`watch-file`, pre-turn and post-turn behave exactly as in 5.0.8.
+
+1. Back up the engine file, then replace it (`<prefix>/lib/memorykit.py` for an
+   `install.sh` install; `head -5 $(which memorykit)` shows the path).
+2. Migrate the database where it lives:
+
+       memorykit --db <your memory.db> upgrade
+
+   This writes `<db>.pre-v6-<timestamp>.bak` first, then adds the
+   `memory_item.pinned` and `memory_item.source_present` columns and the
+   `memory_mirror` table, and sets `schema_version` 6. Additive only: no row is
+   rewritten or moved. Running it again is harmless (no second backup). If any
+   other 6.x command touches a 5.x store first, it makes the same backup before
+   adding the columns (stderr says where).
+3. Check: `memorykit --db <your memory.db> health` should print `"problems": []`.
+4. Optional, to make memorykit the primary memory: pick a file the host already
+   injects every turn (often MEMORY.md) and run
+
+       memorykit --db <your memory.db> install --primary --context-file <that file>
+
+   then make the host call `pre-turn --pins --query "<user message>"` BEFORE it
+   reads its context files, and `post-turn` after the answer. See INTEGRATE.md.
+
+To roll back: `memorykit detach --all --unwatch` (removes the blocks), put the
+5.0.8 `memorykit.py` back, and copy the `.bak` over the database. 5.0.8 also
+runs on the migrated database as is (it ignores the new columns and table);
+pins and mirror flags are then simply not acted on.
+
 # Updating memorykit in place (4.x -> 5.0)
 
 Your data stays where it is. Nothing is exported, moved, or re-imported.

@@ -26,6 +26,52 @@ Vectors are optional; without them it runs on BM25 keyword search.
                  memory.db (SQLite, WAL)   memory-log/*.md (source of truth)
 ```
 
+## Primary mode (6.0)
+
+5.x printed recall on stdout and trusted the host to put it in front of the
+model. Many hosts never do: they inject a **fixed list of files** every turn
+(AGENTS.md, USER.md, MEMORY.md, ...), so recall never reached the model, the
+agent kept everything in MEMORY.md, and a reconciler trimming MEMORY.md
+deleted the lines the agent most wanted in view. 6.0 makes memorykit the
+agent's primary memory by writing into a file the host already injects.
+
+```sh
+memorykit --db ~/agent/memory.db install --primary \
+    --context-file ~/agent/MEMORY.md --pin-pattern '\[PIN\]'
+```
+
+That one step creates or upgrades the store, mirrors MEMORY.md, attaches it,
+and prints the two calls the host must make each turn (`pre-turn --pins
+--query "<user message>"` before the model, `post-turn --jsonl` after).
+
+* **`attach --context-file F`**: every pre-turn rewrites ONE managed block in
+  F, between `<!-- memorykit:begin v6 -->` and `<!-- memorykit:end -->`:
+  every pinned entry, always, then the turn's recall within `--budget-chars`
+  (default 4000; pins are never cut). The write is atomic (temp file + rename,
+  mode and owner kept), never changes a byte outside the block, and is skipped
+  when nothing changed. If someone deletes the block it comes back next turn;
+  if someone truncates it (head or tail cut into it) it is repaired when the
+  remnant provably matches the last block memorykit wrote. Any other stray or
+  unbalanced marker leaves the file untouched, logs once, and shows in
+  `health` notes. `--position top|bottom` (bottom keeps a prompt-cache prefix
+  stable). `detach` removes the block and the registration.
+* **`pin <id>` / `pin --text "..."` / `unpin <id>` / `pin --list`**: pinned
+  entries are exempt from gc, dedup removal, merge, quarantine and sleep's
+  distill-and-wipe. Only an explicit correction (`--supersedes`, `supersede`)
+  retires a pin, and the correction inherits it. A host reconciler that trims
+  the block is harmless: it is back next turn.
+* **`watch-file F`** (or `attach --ingest`): every pre-turn mirrors F unit by
+  unit (`--unit line|paragraph`), keyed by content hash, skipping the managed
+  block. A unit the host removes keeps its node, flagged `source_present=0`,
+  and stays recallable; the block labels it "trimmed from F". memorykit never
+  deletes, asks for, or performs truncation of host files.
+  `--pin-pattern REGEX` pins new units that match (e.g. lines a guard script
+  marks as pins).
+
+Recall in the block skips lines still present in an attached file (the host
+already shows them) and pins (already shown), so the budget goes to what the
+model would not otherwise see. Upgrading from 5.x: see UPGRADE.md.
+
 ## Why v5
 
 Earlier versions leaned on end-of-session passes: `sleep`, `end-session`,
@@ -121,10 +167,14 @@ running it twice is harmless. Then delete any cron or end-of-day call to
 
 | Command | What it does |
 |---|---|
-| `pre-turn` | Start-of-turn tail check, then recall within `--budget` tokens; `--prefer-source NAME` reserves two slots for that speaker; `--no-tail` skips the tail check. |
+| `pre-turn` | Start-of-turn tail check, mirror watched files, recall within `--budget` tokens, rewrite attached blocks; `--prefer-source NAME` reserves two slots for that speaker; `--pins` prints pins first; `--no-tail` skips the tail check; `--no-attach` skips mirroring and block writes. |
+| `install --primary` | 6.0: upgrade/create, `watch-file` + `attach` in one step, print the host's per-turn calls. |
+| `attach`, `detach` | 6.0: keep (or remove) the managed block in a file the host injects. |
+| `pin`, `unpin` | 6.0: always-in-view entries, exempt from gc/dedup/merge/quarantine. |
+| `watch-file` | 6.0: mirror a host memory file; trimmed lines are kept (`--stop` to stop). |
 | `post-turn` | End-of-turn store. `--jsonl` reads a batch on stdin; or `--speaker/--text`. `--no-upkeep` skips the upkeep slice. |
 | `tail` | The tail check's last run and unacknowledged findings. `--ack` clears them (logged). |
-| `upgrade` | In-place migration from any 4.x database (backs up first). |
+| `upgrade` | In-place migration from any 4.x or 5.x database (backs up first). |
 | `upkeep` | Run N upkeep slices now. Never required. |
 | `init`, `capture`, `search`, `get` | The lower-level primitives the hooks are built on. |
 | `supersede`, `feedback`, `promote`, `relate`, `weigh`, `merge`, `quarantine` | Corrections and graph operations; all reversible. |
