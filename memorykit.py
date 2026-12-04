@@ -175,6 +175,11 @@ def now_iso():
 # genuinely disposable.
 
 _REPLAYING = False
+# Log ops that each build one memory_item row (reindex, repair, tail, health).
+ROW_OPS = ("capture", "distill", "doc_version")
+# Log ops that only report; reindex and repair never replay them.
+REPORT_OPS = ("upkeep_inline", "reconcile", "repair_run", "tail_miss", "tail_drift",
+              "tail_ack", "dedupe_log")
 MK_RE = re.compile(r"<!-- mk:(\{.*\}) -->\s*$")
 
 
@@ -197,7 +202,7 @@ def log_md(db_path, record, display):
     with open(path, "a", encoding="utf-8") as fh:
         if new:
             fh.write(f"# memorykit log {day}\n\n")
-        if record.get("id") and record.get("op") in ("capture", "distill"):
+        if record.get("id") and record.get("op") in ROW_OPS:
             fh.flush()
             _LOG_POS[record["id"]] = (f"{day}.md", os.path.getsize(path))
         fh.write(f"- {one_line} <!-- mk:{json.dumps(record, ensure_ascii=False)} -->\n")
@@ -447,6 +452,10 @@ def live_rows(db, project=None):
     if project:
         q += " AND project = ?"
         args.append(project)
+    else:
+        # 6.1: capture-doc version rows hold payloads (a snapshot or a diff),
+        # not memories; their lines are recalled through mirrored nodes.
+        q += " AND project != 'doc'"
     return db.execute(q, args).fetchall()
 
 
@@ -527,6 +536,7 @@ def novelty_adjust(db, text, salience):
 # ---------------------------------------------------------------- tombstoning
 
 MIRROR_PROJECT = "mirror"  # v6: nodes mirrored from host memory files
+DOC_PROJECT = "doc"  # 6.1: capture-doc version rows (snapshot or unified diff)
 
 
 def _col(row, name, default=None):
@@ -543,7 +553,7 @@ def is_pinned(row):
 def is_keeper(row):
     """v6: rows automation must never retire: pinned rows and mirrored host
     lines (a trimmed line has nowhere else to live)."""
-    return is_pinned(row) or _col(row, "project") == MIRROR_PROJECT
+    return is_pinned(row) or _col(row, "project") in (MIRROR_PROJECT, DOC_PROJECT)
 
 
 def is_exempt(row, md):
@@ -725,10 +735,16 @@ def cmd_capture(args):
             "quote": metadata.get("quote", {}), "pinned": bool(pinned)},
             f"[{provenance}] {text}")
     # Terse receipt: the id and the one number that decides its fate.
-    print(f"saved id={short(new_id)} salience={salience}"
-          + (f" provenance={provenance}" if VERBOSE else ""))
+    as_json = getattr(args, "json", False)
+    if not as_json:
+        print(f"saved id={short(new_id)} salience={salience}"
+              + (f" provenance={provenance}" if VERBOSE else ""))
+    upk = None
     if AUTO and not _REPLAYING and not getattr(args, "no_auto", False):
-        upkeep_step(args.db)
+        upk = upkeep_step(args.db, trigger="capture")
+    args._result = {"id": new_id, "salience": salience, "upkeep": upk}
+    if as_json:
+        print(json.dumps(args._result, ensure_ascii=False))
     if vecs is None and not os.environ.get("MEMORYKIT_NO_EMBED"):
         db = connect(args.db)
         if not state_get(db, "warned_no_embed", False):
@@ -1290,7 +1306,8 @@ def cmd_gc(args):
 def cmd_backfill(args):
     db = connect(args.db)
     rows = db.execute(
-        "SELECT id, content FROM memory_item WHERE embedding IS NULL").fetchall()
+        "SELECT id, content FROM memory_item WHERE embedding IS NULL "
+        "AND project != 'doc'").fetchall()
     if not rows:
         print("nothing to backfill")
         return 0
@@ -1587,7 +1604,7 @@ def is_settled(db, t):
     if t["session_key"] and t["session_key"] in ended:
         return True
     newer = db.execute(
-        "SELECT COUNT(*) FROM memory_item WHERE project NOT IN (?, 'mirror') AND learned_at > ?",
+        "SELECT COUNT(*) FROM memory_item WHERE project NOT IN (?, 'mirror', 'doc') AND learned_at > ?",
         (SEMANTIC_PROJECT, t["learned_at"])).fetchone()[0]
     return newer >= SETTLE_TURNS
 
@@ -1743,6 +1760,9 @@ def _log_from_row(db_path, eid):
     if not r:
         return False
     md = json.loads(r["metadata"] or "{}")
+    if r["project"] == DOC_PROJECT and isinstance(md.get("doc"), dict):
+        log_md(db_path, _doc_record_from_row(r, md), _doc_display(md["doc"]))
+        return True
     text = _body(r["content"])
     speaker = {"user-said": "user", "tool-observed": "tool"}.get(
         md.get("provenance"), "agent")
@@ -1857,8 +1877,9 @@ def _window(db, cursor_key, n):
     return rows, nxt
 
 
-def gc_step(db_path, n=None):
-    """Score the next n rows; quarantine (reversibly) those under the floor."""
+def gc_step(db_path, n=None, collect=None):
+    """Score the next n rows; quarantine (reversibly) those under the floor.
+    collect (a list) receives the quarantined ids."""
     n = n or UPKEEP_GC_ROWS
     db = connect(db_path)
     rows, nxt = _window(db, "gc_cursor", n)
@@ -1879,12 +1900,15 @@ def gc_step(db_path, n=None):
         log_md(db_path, {"op": "quarantine", "id": eid, "at": at,
                          "reason": f"gc score {sc:.4f} below floor"},
                f"quarantine {eid}")
+    if collect is not None:
+        collect.extend(eid for eid, _ in out)
     return len(out)
 
 
-def dedup_step(db_path, n=None):
+def dedup_step(db_path, n=None, collect=None):
     """Check the next n rows against the whole live set; merge true dups
-    through the same gates as `dedup` (cosine, text, identifier guard)."""
+    through the same gates as `dedup` (cosine, text, identifier guard).
+    collect (a list) receives [kept, dropped] id pairs."""
     n = n or UPKEEP_DEDUP_ROWS
     db = connect(db_path)
     probe, nxt = _window(db, "dedup_cursor", n)
@@ -1894,7 +1918,7 @@ def dedup_step(db_path, n=None):
         at = now_iso()
         gone = set()
         for p in probe:
-            if p["id"] in gone:
+            if p["id"] in gone or _col(p, "project") == DOC_PROJECT:
                 continue
             pv = load_vec(p)
             if pv:
@@ -1929,41 +1953,90 @@ def dedup_step(db_path, n=None):
     for keep, drop in merged:
         log_md(db_path, {"op": "supersede", "old": drop, "new": keep,
                          "reason": "dedup", "at": now_iso()}, f"dedup {drop} -> {keep}")
+    if collect is not None:
+        collect.extend([k, d] for k, d in merged)
     return len(merged)
 
 
-def upkeep_step(db_path, distill=None):
+UPKEEP_COUNTS = ("distilled", "wiped", "quarantined", "merged")
+_UPKEEP_IDS_MAX = 200  # ids kept per kind in state; the log record has them all
+
+
+def upkeep_step(db_path, distill=None, trigger=None):
     """One bounded slice of maintenance. Never raises, never needs a lock
     held across calls, and costs the same whether the last call was a
-    minute or a month ago."""
+    minute or a month ago.
+
+    Returns {distilled, wiped, quarantined, merged, ids: {distilled: [new
+    entry ids], wiped: [raw turn ids], quarantined: [ids], merged: [[kept,
+    dropped], ...]}}, or {} when another writer held the lock.
+
+    6.1: trigger ("capture" or "post-turn") marks a slice that ran inside
+    another call. It is recorded as upkeep_inline_last (shown by `upkeep`
+    and `health`), and when it changed anything it is logged as an
+    upkeep_inline record naming every id and reported in one stderr line,
+    so a later `upkeep` that says 0 can be explained (Miso's week report)."""
     try:
         with writer_lock(db_path, timeout=5.0):
-            return _upkeep_locked(db_path, distill)
+            return _upkeep_locked(db_path, distill, trigger)
     except TimeoutError:
         return {}  # another process is writing; the next turn does this slice
 
 
-def _upkeep_locked(db_path, distill=None):
+def _upkeep_locked(db_path, distill=None, trigger=None):
     res = {}
+    col = {"distilled": [], "reused": [], "wiped": []}
+    qids, mids = [], []
     for name, fn in (
-            ("distilled", lambda: _distill_step(db_path, distill)),
-            ("quarantined", lambda: gc_step(db_path)),
-            ("merged", lambda: dedup_step(db_path))):
+            ("distilled", lambda: _distill_step(db_path, distill, collect=col)),
+            ("quarantined", lambda: gc_step(db_path, collect=qids)),
+            ("merged", lambda: dedup_step(db_path, collect=mids))):
         try:
             res[name] = fn()
         except Exception as e:  # one failing slice must not stop the turn
             res[name] = 0
             print(f"upkeep {name} skipped: {e}", file=sys.stderr)
+    res = {"distilled": res.get("distilled", 0), "wiped": len(col["wiped"]),
+           "quarantined": res.get("quarantined", 0), "merged": res.get("merged", 0)}
+    ids = {"distilled": col["distilled"], "wiped": col["wiped"],
+           "quarantined": qids, "merged": mids}
+    if col["reused"]:
+        ids["reused"] = col["reused"]
+    at = now_iso()
+    kept = {k: v[:_UPKEEP_IDS_MAX] for k, v in ids.items()}
     try:
         db = connect(db_path)
-        state_set(db, "upkeep_last", {"at": now_iso(), **res})
+        state_set(db, "upkeep_last", {"at": at, **res, "ids": kept,
+                                      **({"trigger": trigger} if trigger else {})})
+        if trigger:
+            state_set(db, "upkeep_inline_last", {"at": at, "trigger": trigger, **res,
+                                                 "ids": kept})
         db.commit()
         db.close()
     except sqlite3.Error:
         pass
-    if VERBOSE and any(res.values()):
-        print("upkeep: " + " ".join(f"{k}={v}" for k, v in res.items() if v))
+    res["ids"] = ids
+    if trigger and any(res[k] for k in UPKEEP_COUNTS):
+        log_md(db_path, {"op": "upkeep_inline", "at": at, "trigger": trigger,
+                         **{k: res[k] for k in UPKEEP_COUNTS}, "ids": ids},
+               f"upkeep inside {trigger}: " + _upkeep_summary(res))
+        print(f"memorykit: upkeep inside {trigger}: {_upkeep_summary(res)}",
+              file=sys.stderr)
+    if VERBOSE and any(res[k] for k in UPKEEP_COUNTS):
+        print("upkeep: " + " ".join(f"{k}={res[k]}" for k in UPKEEP_COUNTS if res[k]))
     return res
+
+
+def _upkeep_summary(res):
+    """distilled 1 [id] wiped 2 [id id] ... with ids, short form."""
+    ids = res.get("ids") or {}
+    parts = []
+    for k in UPKEEP_COUNTS:
+        v = ids.get(k) or []
+        flat = [short(p[1]) + "->" + short(p[0]) if isinstance(p, (list, tuple)) else short(p)
+                for p in v]
+        parts.append(f"{k} {res.get(k, 0)}" + (f" [{' '.join(flat)}]" if flat else ""))
+    return ", ".join(parts)
 
 
 def _settled_estimate(db_path):
@@ -1974,7 +2047,7 @@ def _settled_estimate(db_path):
     db = connect(db_path)
     try:
         stamps = [r[0] for r in db.execute(
-            "SELECT learned_at FROM memory_item WHERE project NOT IN (?, 'mirror') "
+            "SELECT learned_at FROM memory_item WHERE project NOT IN (?, 'mirror', 'doc') "
             "ORDER BY learned_at DESC LIMIT ?",
             (SEMANTIC_PROJECT, SETTLE_TURNS)).fetchall()]
         if len(stamps) < SETTLE_TURNS:
@@ -1983,7 +2056,7 @@ def _settled_estimate(db_path):
                 - datetime.timedelta(hours=SETTLE_HOURS)).isoformat()
         floor = stamps[-1]
         return db.execute(
-            "SELECT COUNT(*) FROM memory_item WHERE project NOT IN (?, 'mirror') AND "
+            "SELECT COUNT(*) FROM memory_item WHERE project NOT IN (?, 'mirror', 'doc') AND "
             "status != 'rejected' AND superseded_by IS NULL AND salience >= ? "
             "AND (learned_at < ? OR learned_at < ?)",
             (SEMANTIC_PROJECT, SLEEP_MIN_SALIENCE, floor, aged)).fetchone()[0]
@@ -2005,8 +2078,10 @@ def _catchup_limit(db_path):
     return min(UPKEEP_CATCHUP, max(base, over + base)), est
 
 
-def _distill_step(db_path, limit=None):
+def _distill_step(db_path, limit=None, collect=None):
     est = None
+    if collect is None:
+        collect = {}
     if not limit:
         limit, est = _catchup_limit(db_path)
     out = io.StringIO()
@@ -2015,14 +2090,16 @@ def _distill_step(db_path, limit=None):
             db=db_path, apply=True, min_age_hours=0.0,
             min_salience=SLEEP_MIN_SALIENCE, distiller=AUTO_DISTILLER,
             no_sweep=True, settled_only=True, quiet_lock=True,
-            limit=limit or UPKEEP_DISTILL))
+            limit=limit or UPKEEP_DISTILL, collect=collect))
     m = re.search(r"distilled (\d+)", out.getvalue())
     n = int(m.group(1)) if m else 0
     if limit > UPKEEP_DISTILL and n:
         # Catch-up ran: say so in the log, which replay ignores, and on stderr.
         log_md(db_path, {"op": "reconcile", "at": now_iso(),
                          "what": "settled_backlog", "estimate": est,
-                         "slice": limit, "distilled": n},
+                         "slice": limit, "distilled": n,
+                         "ids": list(collect.get("distilled", [])),
+                         "wiped_ids": list(collect.get("wiped", []))},
                f"reconcile: backlog about {est}, distilled {n} (slice {limit})")
         print(f"memorykit: backlog catch-up distilled {n} "
               f"(backlog about {est}, slice {limit})", file=sys.stderr)
@@ -2079,7 +2156,8 @@ def _drift(db_path):
     db_ids = {r[0] for r in db.execute("SELECT id FROM memory_item")}
     db.close()
     log_ids = _log_capture_ids(recs)
-    log_only = {r["id"] for r, _, _ in recs if r.get("op") == "capture"} - db_ids
+    log_only = {r["id"] for r, _, _ in recs
+                if r.get("op") in ("capture", "doc_version")} - db_ids
     return sorted(log_only), sorted(db_ids - log_ids)
 
 
@@ -2183,7 +2261,7 @@ def _log_find(db_path, eid, fname, off):
             rec = json.loads(m.group(1))
         except ValueError:
             return False
-        return rec.get("id") == eid and rec.get("op") in ("capture", "distill")
+        return rec.get("id") == eid and rec.get("op") in ROW_OPS
 
     if off is not None:
         try:
@@ -2292,10 +2370,17 @@ def _tail_check_locked(db_path, at):
                                                  "file": loc[0]})
         # 2. Gaps: a turn that started and never finished; a long silence.
         last_post_at = posts[-1]["at"] if posts else ""
+        last_post_ids = list(posts[-1].get("ids", [])) if posts else []
         if last_pre and last_pre.get("at", "") > last_post_at:
+            # 6.1: ids, not counts. The rows written since the last receipt are
+            # what the unfinished turn may have left; name them.
+            since = [r[0] for r in db.execute(
+                "SELECT id FROM memory_item WHERE learned_at > ? AND project != 'doc' "
+                "ORDER BY rowid LIMIT 100", (last_post_at or "",))]
             add(f"unfinished:{last_post_at}",
                 {"kind": "tail_drift", "what": "unfinished_turn",
-                 "pre_at": last_pre["at"], "last_post_at": last_post_at})
+                 "pre_at": last_pre["at"], "last_post_at": last_post_at,
+                 "ids": since, "last_post_ids": last_post_ids})
         if EXPECTED_INTERVAL > 0:
             ref = (last_pre or {}).get("at") or last_post_at
             if ref:
@@ -2307,7 +2392,8 @@ def _tail_check_locked(db_path, at):
                 if gap > EXPECTED_INTERVAL:
                     add(f"gap:{ref}", {"kind": "tail_drift", "what": "gap",
                                        "since": ref, "gap_s": int(gap),
-                                       "expected_s": int(EXPECTED_INTERVAL)})
+                                       "expected_s": int(EXPECTED_INTERVAL),
+                                       "ids": [], "last_post_ids": last_post_ids})
         for f in new:
             f["at"] = at
         if new:
@@ -2317,7 +2403,9 @@ def _tail_check_locked(db_path, at):
         state_set(db, "tail_seen", seen[-_TAIL_SEEN_MAX:])
         state_set(db, "tail_last_pre", {"at": at})
         state_set(db, "tail_last", {"at": at, "checked_turns": len(posts),
-                                    "checked_rows": len(want), "new": len(new)})
+                                    "checked_rows": len(want), "new": len(new),
+                                    "checked_ids": want[-100:],
+                                    "new_ids": _finding_ids(new)})
         db.commit()
     finally:
         db.close()
@@ -2332,14 +2420,27 @@ def _tail_check_locked(db_path, at):
                f"last turn are missing: " + " ".join(short(i) for i in rows + lines))
     if drift:
         what = ", ".join(sorted({f["what"] for f in drift}))
-        log_md(db_path, {"op": "tail_drift", "at": at, "findings": drift},
-               f"tail check: {what}")
+        dids = _finding_ids(drift)
+        log_md(db_path, {"op": "tail_drift", "at": at, "ids": dids, "findings": drift},
+               f"tail check: {what}" + (": " + " ".join(short(i) for i in dids)
+                                        if dids else ""))
     if new:
         print("memorykit: tail check recorded " + ", ".join(
             f"{f['what']}" + (f" {short(f['id'])}" if f.get("id") else "")
+            + (" ids=" + ",".join(short(i) for i in f["ids"]) if f.get("ids") else "")
             for f in new) + " (nothing repaired; `tail --ack` after a look)",
             file=sys.stderr)
     return new
+
+
+def _finding_ids(findings):
+    """Every row id a list of tail findings names, in order, once."""
+    out = []
+    for f in findings:
+        for i in ([f["id"]] if f.get("id") else []) + list(f.get("ids") or []):
+            if i not in out:
+                out.append(i)
+    return out
 
 
 def cmd_tail(args):
@@ -2349,13 +2450,14 @@ def cmd_tail(args):
     unacked = state_get(db, "tail_unacked", []) or []
     out = {"enabled": TAIL_CHECK, "last": state_get(db, "tail_last", {}),
            "turns_watched": [{"kind": p.get("kind"), "at": p.get("at"),
-                              "rows": len(p.get("ids", []))}
+                              "rows": len(p.get("ids", [])), "ids": p.get("ids", [])}
                              for p in state_get(db, "tail_posts", []) or []],
            "unacked": unacked}
     if args.ack and unacked:
         state_set(db, "tail_unacked", [])
         db.commit()
-        log_md(args.db, {"op": "tail_ack", "at": now_iso(), "count": len(unacked)},
+        log_md(args.db, {"op": "tail_ack", "at": now_iso(), "count": len(unacked),
+                         "ids": _finding_ids(unacked)},
                f"tail check: acknowledged {len(unacked)} finding(s)")
         out["acked"] = unacked   # what this call just cleared
         out["unacked"] = []
@@ -2399,10 +2501,46 @@ def post_turn(db_path, turns, upkeep=True):
         _journal_append(db_path, recs)
     _crash("after_journal")
     replay_journal(db_path)
+    upk = None
     if upkeep and AUTO:
-        upkeep_step(db_path)
+        upk = upkeep_step(db_path, trigger="post-turn")
     _tail_record_post(db_path, ids)
-    return ids
+    return TurnIds(ids, upk)
+
+
+class TurnIds(list):
+    """post_turn's return: the stored ids (still a plain list to old callers),
+    plus .upkeep, the bounded upkeep slice this call ran (None when it ran
+    none): {distilled, wiped, quarantined, merged, ids}."""
+
+    def __init__(self, ids, upkeep=None):
+        super().__init__(ids)
+        self.upkeep = upkeep
+
+
+def capture(db_path, text, speaker="agent", provenance=None, session="", source="",
+            salience=None, **kw):
+    """Python form of `capture`. Returns {"id", "salience", "upkeep"} (upkeep:
+    the slice this capture ran, or None), or raises ValueError when the turn
+    is refused (provenance firewall) or too short to index."""
+    if not os.path.exists(db_path):
+        init_db_quiet(db_path)
+    ns = argparse.Namespace(
+        db=db_path, speaker=speaker, text=text, session=session, turn=kw.get("turn", ""),
+        provenance=provenance, salience=salience, supersedes=kw.get("supersedes", ""),
+        supersession_key=kw.get("supersession_key", ""), parent_ids=kw.get("parent_ids", ""),
+        check=False, project=kw.get("project", "turns"), protected=bool(kw.get("protected")),
+        source=source, quote=kw.get("quote", ""), quote_source=kw.get("quote_source", ""),
+        no_auto=bool(kw.get("no_auto")), json=False)
+    err = io.StringIO()
+    with writer_lock(db_path), contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(err):
+        rc = cmd_capture(ns)
+    sys.stderr.write(err.getvalue())
+    res = getattr(ns, "_result", None)
+    if rc != 0 or res is None:
+        raise ValueError(err.getvalue().strip() or f"capture refused (rc {rc})")
+    return res
 
 
 def init_db_quiet(db_path):
@@ -2444,7 +2582,11 @@ def cmd_post_turn(args):
                   file=sys.stderr)
             return 2
     ids = post_turn(args.db, turns, upkeep=not args.no_upkeep)
-    print(f"stored {len(ids)}" + (f" last={short(ids[-1])}" if ids else ""))
+    if getattr(args, "json", False):
+        print(json.dumps({"stored": len(ids), "ids": list(ids), "upkeep": ids.upkeep},
+                         ensure_ascii=False))
+    else:
+        print(f"stored {len(ids)}" + (f" last={short(ids[-1])}" if ids else ""))
     return 0
 
 
@@ -2455,11 +2597,21 @@ def cmd_upkeep(args):
         if r and (r["restored"] or r["logged"]):
             print(f"repair: restored {len(r['restored'])}, logged {len(r['logged'])} "
                   "(named in a repair_run log record)")
-    tot = {}
+    tot, ids = {}, {}
     for _ in range(max(1, args.steps)):
         for k, v in upkeep_step(args.db).items():
-            tot[k] = tot.get(k, 0) + v
-    print(json.dumps(tot))
+            if k == "ids":
+                for kk, vv in v.items():
+                    ids.setdefault(kk, []).extend(vv)
+            else:
+                tot[k] = tot.get(k, 0) + v
+    tot["ids"] = ids
+    # 6.1: what the last slice inside a capture/post-turn did. A 0 here after
+    # rows were just distilled means that slice already did the work.
+    db = connect(args.db)
+    tot["last_inline"] = state_get(db, "upkeep_inline_last", None)
+    db.close()
+    print(json.dumps(tot, ensure_ascii=False))
     return 0
 
 
@@ -2550,7 +2702,7 @@ def cmd_health(args):
     """Read-only. One JSON object; exit 0 healthy, 1 if anything needs a look."""
     db = connect(args.db)
     q = lambda sql, *a: db.execute(sql, a).fetchone()[0]
-    raw_live = q("SELECT COUNT(*) FROM memory_item WHERE project NOT IN (?, 'mirror') AND "
+    raw_live = q("SELECT COUNT(*) FROM memory_item WHERE project NOT IN (?, 'mirror', 'doc') AND "
                  "status != 'rejected' AND superseded_by IS NULL", SEMANTIC_PROJECT)
     sel = argparse.Namespace(db=args.db, apply=False, min_age_hours=0.0,
                              min_salience=SLEEP_MIN_SALIENCE, distiller="",
@@ -2566,7 +2718,7 @@ def cmd_health(args):
               "WHERE t.status != 'rejected' AND p.status != 'rejected' "
               "AND p.superseded_by IS NULL")
     oldest = db.execute(
-        "SELECT MIN(learned_at) FROM memory_item WHERE project NOT IN (?, 'mirror') AND "
+        "SELECT MIN(learned_at) FROM memory_item WHERE project NOT IN (?, 'mirror', 'doc') AND "
         "status != 'rejected' AND superseded_by IS NULL",
         (SEMANTIC_PROJECT,)).fetchone()[0]
     db_ids = {r[0] for r in db.execute("SELECT id FROM memory_item")}
@@ -2588,6 +2740,8 @@ def cmd_health(args):
                          "status='rejected' AND json_extract(metadata,'$.tombstone_reason') "
                          "LIKE 'gc score%'"),
         "upkeep_last": state_get(db, "upkeep_last", {}),
+        "upkeep_inline_last": state_get(db, "upkeep_inline_last", {}),
+        "doc_versions": q("SELECT COUNT(*) FROM memory_item WHERE project=?", DOC_PROJECT),
         "journal_pending": len(_journal_read(args.db)[0]),
         "possible_conflicts": q("SELECT COUNT(*) FROM memory_item WHERE project=? "
                                 "AND status != 'rejected' AND superseded_by IS NULL "
@@ -2600,6 +2754,8 @@ def cmd_health(args):
         "in_db_not_in_log_ids": sorted(db_ids - seen)[:100],
         "in_log_not_in_db_ids": sorted(seen - db_ids)[:100],
         "unparseable_log_lines": bad_lines[:100],
+        "unparseable_log_ids": {k: v for k, v in _LAST_BAD_IDS.items()
+                                if k in set(bad_lines[:100])},
         "lock": state,
         "lock_info": info,
         "auto": AUTO,
@@ -2640,9 +2796,13 @@ def cmd_health(args):
     tu = report["tail_unacked"]
     if tu:
         kinds = ", ".join(sorted({f.get("what", "?") for f in tu}))
+        tids = _finding_ids(tu)
         notes.append(f"tail check: {len(tu)} unacknowledged finding(s) since "
                      f"{tu[0].get('at', '?')[:19]} ({kinds}); nothing was repaired. "
-                     "Look with `tail`, then `tail --ack`")
+                     + (f"ids: {' '.join(short(i) for i in tids[:20])}"
+                        + (f" (+{len(tids) - 20} more)" if len(tids) > 20 else "") + ". "
+                        if tids else "")
+                     + "Look with `tail`, then `tail --ack`")
     for p, a in report["attached"].items():
         if a.get("warn"):
             notes.append(f"attach: {a['warn']} memorykit markers in {p}; its block is "
@@ -2754,13 +2914,13 @@ def _sleep(args):
     cutoff = (nowdt - datetime.timedelta(hours=args.min_age_hours)).isoformat()
     turns = db.execute(
         "SELECT * FROM memory_item WHERE status != 'rejected' AND "
-        "superseded_by IS NULL AND project NOT IN (?, 'mirror') AND learned_at <= ? "
+        "superseded_by IS NULL AND project NOT IN (?, 'mirror', 'doc') AND learned_at <= ? "
         "ORDER BY learned_at", (SEMANTIC_PROJECT, cutoff)).fetchall()
     if getattr(args, "settled_only", False):
         # One pass instead of a COUNT per turn: a turn is in the working
         # window if it is among the newest SETTLE_TURNS raw captures.
         stamps = [r[0] for r in db.execute(
-            "SELECT learned_at FROM memory_item WHERE project NOT IN (?, 'mirror') "
+            "SELECT learned_at FROM memory_item WHERE project NOT IN (?, 'mirror', 'doc') "
             "ORDER BY learned_at DESC LIMIT ?",
             (SEMANTIC_PROJECT, SETTLE_TURNS)).fetchall()]
         floor = stamps[-1] if len(stamps) >= SETTLE_TURNS else None
@@ -2774,6 +2934,11 @@ def _sleep(args):
                  or t["learned_at"] < aged]
     distilled = wiped = skipped = reused = errors = 0
     limit = getattr(args, "limit", 0) or 0
+    col = getattr(args, "collect", None)  # 6.1: ids for the upkeep report
+    if not isinstance(col, dict):
+        col = {}
+    for k in ("distilled", "reused", "wiped"):
+        col.setdefault(k, [])
     for t in turns:
         if limit and distilled + reused >= limit:
             break  # bounded: the rest waits for the next turn's upkeep
@@ -2803,6 +2968,7 @@ def _sleep(args):
             if existing:
                 parent = existing["subject_id"]
                 reused += 1
+                col["reused"].append(parent)
                 # The entry may have been committed by a run that died before
                 # logging it. Re-log it so the markdown can rebuild it (replay
                 # of a duplicate record is a no-op).
@@ -2844,6 +3010,7 @@ def _sleep(args):
                                  "quote": md.get("quote", {})},
                        f"[distilled {prov}] {text}")
                 distilled += 1
+                col["distilled"].append(parent)
             # verify, then wipe
             at2 = now_iso()
             done = wipe_turns(db, parent, group, at2)
@@ -2851,6 +3018,7 @@ def _sleep(args):
             log_md(args.db, {"op": "wipe", "parent": parent, "turns": group,
                              "at": at2}, f"wipe {len(done)} turn(s) into {parent}")
             wiped += len(done)
+            col["wiped"].extend(done)
         except Exception as e:
             db.rollback()
             errors += 1
@@ -2908,7 +3076,7 @@ def cmd_reindex(args):
     try:
         for rec, f, n in records:
             op = rec.get("op")
-            if op in ("capture", "distill"):
+            if op in ROW_OPS:
                 # 5.0.2 repair could log a distilled row a second time as a
                 # capture; the distill record is the real one.
                 if rec.get("id") in built or (op == "capture" and rec.get("id") in distilled):
@@ -2982,7 +3150,8 @@ def cmd_reindex(args):
                     relate(db, rec["a"], rec["b"], rec["predicate"], rec["weight"], rec["at"])
                     db.commit()
                 except ValueError as e:
-                    print(f"replay: {e}", file=sys.stderr)
+                    print(f"replay: skipped relate a={rec.get('a')} b={rec.get('b')} "
+                          f"at {f}:{n + 1}: {e}", file=sys.stderr)
                 db.close()
             elif op == "weigh":
                 with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
@@ -3056,8 +3225,21 @@ def cmd_reindex(args):
                     wipe_turns(db, rec["parent"], rec["turns"], rec["at"])
                     db.commit()
                 except RuntimeError as e:
-                    print(f"replay: {e}", file=sys.stderr)
+                    print(f"replay: skipped wipe parent={rec.get('parent')} "
+                          f"turns={','.join(rec.get('turns') or [])} at {f}:{n + 1}: {e}",
+                          file=sys.stderr)
                 db.close()
+            elif op == "doc_version":
+                db = connect(args.db)
+                try:
+                    _insert_doc_row(db, rec)
+                    db.commit()
+                except (KeyError, ValueError, sqlite3.Error) as e:
+                    print(f"replay: skipped doc_version {rec.get('id')} at {f}:{n + 1}: {e}",
+                          file=sys.stderr)
+                db.close()
+            elif op in REPORT_OPS:
+                pass  # reports only (upkeep_inline, reconcile, ...): nothing to rebuild
     finally:
         _REPLAYING = False
     print(f"reindexed {len(records)} record(s) from {len(files)} file(s): "
@@ -3071,11 +3253,15 @@ def cmd_reindex(args):
     return 0
 
 
+_ID_IN_LINE = re.compile(r'"(?:id|old|parent|keep)": "([0-9a-f]{6,})"')
+_LAST_BAD_IDS = {}  # file:line -> id readable in the torn record, from the last scan
+
+
 def _scan_log(d, quiet=False):
     """Every mk record in the markdown log, sorted by time, plus the lines that
     look like records but cannot be parsed (torn writes, hand edits). Each bad
     line is reported on stderr as <file>:<line> unless quiet."""
-    recs, bad = [], []
+    recs, bad, bad_ids = [], [], {}
     files = sorted(f for f in os.listdir(d) if f.endswith(".md")) if os.path.isdir(d) else []
     for f in files:
         for n, line in enumerate(open(os.path.join(d, f), encoding="utf-8", errors="replace")):
@@ -3088,10 +3274,17 @@ def _scan_log(d, quiet=False):
                 recs.append((json.loads(m.group(1)), f, n))
             except (ValueError, json.JSONDecodeError):
                 bad.append(f"{f}:{n + 1}")
+                mi = _ID_IN_LINE.search(line.split("<!-- mk:", 1)[1])
+                if mi:  # 6.1: name the id a torn record still carries
+                    bad_ids[f"{f}:{n + 1}"] = mi.group(1)
     if bad and not quiet:
         print(f"skipped {len(bad)} unparseable record(s):", file=sys.stderr)
         for loc in bad:
-            print(f"  skipped unparseable record at {loc}", file=sys.stderr)
+            print(f"  skipped unparseable record at {loc}"
+                  + (f" id={bad_ids[loc]}" if loc in bad_ids else " (no id readable)"),
+                  file=sys.stderr)
+    _LAST_BAD_IDS.clear()
+    _LAST_BAD_IDS.update(bad_ids)
     recs.sort(key=lambda x: (x[0].get("at", ""), x[1], x[2]))
     return recs, bad
 
@@ -3102,7 +3295,7 @@ def _read_log_records(d):
 
 def _log_capture_ids(recs):
     return {r["id"] for r, _, _ in recs
-            if r.get("op") in ("capture", "distill") and r.get("id")}
+            if r.get("op") in ROW_OPS and r.get("id")}
 
 
 def _norm(t):
@@ -3236,16 +3429,22 @@ def cmd_repair(args):
     db.close()
     log_ids = _log_capture_ids(recs)  # capture AND distill records both rebuild a row
     missing = [r for r, _, _ in recs if r.get("op") == "capture" and r["id"] not in db_ids]
+    doc_missing = []
+    for r, _, _ in recs:  # 6.1: capture-doc versions are rebuilt from their record
+        if r.get("op") == "doc_version" and r.get("id") not in db_ids \
+                and r.get("id") not in {x["id"] for x in doc_missing}:
+            doc_missing.append(r)
+    missing_all = missing + doc_missing
     orphans = sorted(db_ids - log_ids)
-    print(f"drift: {len(missing)} log-only capture(s), {len(orphans)} db-only row(s)")
-    for r in missing:
+    print(f"drift: {len(missing_all)} log-only capture(s), {len(orphans)} db-only row(s)")
+    for r in missing_all:
         print(f"  log-only {r['id']}")
     for i in orphans:
         print(f"  db-only  {i}")
     if not args.apply:
         print("dry run: pass --apply to repair (a backup is made first)")
         return 0
-    if not missing and not orphans:
+    if not missing_all and not orphans:
         print("nothing to repair")
         return 0
     with writer_lock(args.db):
@@ -3276,7 +3475,8 @@ def cmd_repair(args):
                 with contextlib.redirect_stdout(io.StringIO()):
                     try:
                         cmd_capture(ns)
-                    except sqlite3.IntegrityError:
+                    except sqlite3.IntegrityError as e:
+                        print(f"repair: skipped capture {rec['id']}: {e}", file=sys.stderr)
                         continue
                 db = connect(args.db)
                 row = db.execute("SELECT metadata FROM memory_item WHERE id=?", (rec["id"],)).fetchone()
@@ -3289,6 +3489,15 @@ def cmd_repair(args):
                     db.execute("UPDATE memory_item SET metadata=? WHERE id=?", (json.dumps(md), rec["id"]))
                     db.commit()
                     new_ids.add(rec["id"])
+                db.close()
+            for rec in doc_missing:
+                db = connect(args.db)
+                try:
+                    _insert_doc_row(db, rec)
+                    db.commit()
+                    new_ids.add(rec["id"])
+                except (KeyError, ValueError, sqlite3.Error) as e:
+                    print(f"repair: skipped doc_version {rec.get('id')}: {e}", file=sys.stderr)
                 db.close()
             for rec, _, _ in recs:
                 op = rec.get("op")
@@ -3303,7 +3512,9 @@ def cmd_repair(args):
                         relate(db, rec["a"], rec["b"], rec["predicate"], rec["weight"], rec["at"])
                     db.commit()
                 except (ValueError, KeyError, sqlite3.Error) as e:
-                    print(f"repair: skipped {op}: {e}", file=sys.stderr)
+                    rid = [rec.get(k) for k in ("id", "old", "new", "a", "b") if rec.get(k)]
+                    print(f"repair: skipped {op} {' '.join(rid) or '(no id)'}: {e}",
+                          file=sys.stderr)
                 db.close()
         finally:
             _REPLAYING = False
@@ -3770,11 +3981,21 @@ def ingest_file(db_path, path, cfg):
             data = fh.read()
     except FileNotFoundError:
         return {"missing": True}
+    return _mirror_apply(db_path, path, file_units(data, cfg.get("unit", "line")), cfg,
+                         echo_key="v6_block:" + path,
+                         default_source="file:" + os.path.basename(path),
+                         label=os.path.basename(path))
+
+
+def _mirror_apply(db_path, path, units, cfg, echo_key=None, default_source="",
+                  label=""):
+    """The mirror step shared by watch-file and capture-doc: `units` ({hash:
+    text}) is the whole current content of `path` (a file path, or
+    "doc:<name>" for capture-doc). Caller holds the writer lock."""
     db = connect(db_path)
     try:
-        last = state_get(db, "v6_block:" + path, "") or ""
+        last = (state_get(db, echo_key, "") or "") if echo_key else ""
         echo = {_norm_unit(x) for x in last.splitlines() if len(_norm_unit(x)) > 12}
-        units = file_units(data, cfg.get("unit", "line"))
         have = {r["hash"]: (r["item_id"], r["present"]) for r in db.execute(
             "SELECT hash, item_id, present FROM memory_mirror WHERE path=?", (path,))}
         at = now_iso()
@@ -3787,7 +4008,7 @@ def ingest_file(db_path, path, cfg):
         back = [h for h, (_, p) in have.items() if not p and h in units]
         prov = cfg.get("provenance") or "agent-said"
         mtype, conf = PROVENANCE[prov]
-        src = cfg.get("source") or "file:" + os.path.basename(path)
+        src = cfg.get("source") or default_source
         recs = []
         vecs = embed_texts([t[:4000] for _, t in new]) if new else None
         for k, (h, t) in enumerate(new):
@@ -3815,7 +4036,7 @@ def ingest_file(db_path, path, cfg):
                               "supersession_key": "", "parents": [], "protected": True,
                               "novelty": "mirror", "source": src, "quote": {},
                               "pinned": False, "mirror": {"path": path, "hash": h}},
-                             f"[mirror {os.path.basename(path)}] {t}"))
+                             f"[mirror {label}] {t}"))
             else:
                 db.execute("UPDATE memory_item SET source_present=1 WHERE id=?", (eid,))
             db.execute("INSERT OR REPLACE INTO memory_mirror VALUES (?, ?, ?, 1, ?, ?)",
@@ -3837,10 +4058,11 @@ def ingest_file(db_path, path, cfg):
         log_md(db_path, {"op": "mirror_state", "at": at, "path": path,
                          "absent": [have[h][0] for h in gone],
                          "present": [have[h][0] for h in back]},
-               f"mirror {os.path.basename(path)}: {len(gone)} trimmed by host (kept), "
+               f"mirror {label}: {len(gone)} trimmed by host (kept), "
                f"{len(back)} back")
     return {"new": len(new), "trimmed": len(gone), "back": len(back),
-            "units": len(units)}
+            "units": len(units), "new_ids": [r["id"] for r, _ in recs],
+            "trimmed_ids": [have[h][0] for h in gone]}
 
 
 # ------------------------------------------------- v6: the managed block
@@ -4322,6 +4544,391 @@ def cmd_unpin(args):
     return 0
 
 
+# ------------------------------------------------- 6.1: capture-doc
+#
+# A host whose agent edits a document through a tool (update_doc and the like)
+# calls capture-doc with the new full text right before that tool writes it.
+# The first capture of a name stores a full snapshot; later ones store a
+# unified diff against the previous version, with a fresh snapshot every
+# DOC_SNAPSHOT_EVERY versions or whenever the diff would be bigger than the
+# text. doc-restore rebuilds any version byte for byte from the DB (or from
+# the markdown log alone), checking a sha256 at every step. The doc's lines
+# are also mirrored as nodes (like watch-file, under "doc:<name>"), so recall
+# finds doc content, and a line a later version removes stays recallable.
+# Reported in Miso's week report: summaries alone could not restore a doc.
+
+DOC_SNAPSHOT_EVERY = int(os.environ.get("MEMORYKIT_DOC_SNAPSHOT_EVERY", "20"))
+_NO_EOL = "\\ No newline at end of file\n"
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _doc_lines(text):
+    """Split on "\\n" only (never \\r, \\x0b, U+2028...), keeping the ends.
+    "".join(_doc_lines(t)) == t for every str t."""
+    parts = text.split("\n")
+    return [x + "\n" for x in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
+def _sha256(text):
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def doc_diff(old, new, name="doc", context=3):
+    """A unified diff from old to new (GNU format, including the
+    "\\ No newline at end of file" marker), exact for any text."""
+    a, b = _doc_lines(old), _doc_lines(new)
+    out = [f"--- {name}\n", f"+++ {name}\n"]
+
+    def emit(tag, line):
+        out.append(tag + line)
+        if not line.endswith("\n"):
+            out.append("\n" + _NO_EOL)
+
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    for group in sm.get_grouped_opcodes(context):
+        i1, i2, j1, j2 = group[0][1], group[-1][2], group[0][3], group[-1][4]
+        out.append(f"@@ -{i1 + 1 if i2 > i1 else i1},{i2 - i1} "
+                   f"+{j1 + 1 if j2 > j1 else j1},{j2 - j1} @@\n")
+        for tag, a1, a2, b1, b2 in group:
+            if tag == "equal":
+                for ln in a[a1:a2]:
+                    emit(" ", ln)
+                continue
+            for ln in a[a1:a2]:
+                emit("-", ln)
+            for ln in b[b1:b2]:
+                emit("+", ln)
+    return "".join(out)
+
+
+def doc_patch(old, diff):
+    """Apply a doc_diff to old. Every context and removed line is checked;
+    any mismatch raises ValueError (never a silent wrong restore)."""
+    a = _doc_lines(old)
+    lines = _doc_lines(diff)
+    out, pos, i = [], 0, 0
+    while i < len(lines) and not lines[i].startswith("@@"):
+        i += 1  # the --- / +++ header
+    while i < len(lines):
+        m = _HUNK_RE.match(lines[i])
+        if not m:
+            raise ValueError(f"bad hunk header at diff line {i + 1}")
+        start, length = int(m.group(1)), int(m.group(2) or 1)
+        start = start - 1 if length > 0 else start
+        if start < pos or start > len(a):
+            raise ValueError(f"hunk out of order at diff line {i + 1}")
+        out.extend(a[pos:start])
+        pos = start
+        i += 1
+        while i < len(lines) and not lines[i].startswith("@@"):
+            ln = lines[i]
+            tag, body = ln[:1], ln[1:]
+            if i + 1 < len(lines) and lines[i + 1] == _NO_EOL:
+                body = body[:-1]  # the "\n" emit added before the marker
+                i += 1
+            if tag in (" ", "-"):
+                if pos >= len(a) or a[pos] != body:
+                    raise ValueError(f"diff does not apply at old line {pos + 1}")
+                pos += 1
+                if tag == " ":
+                    out.append(body)
+            elif tag == "+":
+                out.append(body)
+            else:
+                raise ValueError(f"bad diff line {i + 1}")
+            i += 1
+    out.extend(a[pos:])
+    return "".join(out)
+
+
+def _doc_display(d):
+    return (f"doc {d.get('name')} v{d.get('version')} {d.get('kind')} "
+            f"({d.get('bytes')} bytes, sha256 {str(d.get('sha256'))[:12]})")
+
+
+def _doc_content(d, payload):
+    # The header is one line the kit writes; the payload follows it exactly.
+    name = " ".join(str(d["name"]).split())
+    return f"[doc name={name} v={d['version']} kind={d['kind']}]\n{payload}"
+
+
+def _doc_payload(content):
+    return content.split("\n", 1)[1] if "\n" in (content or "") else ""
+
+
+def _insert_doc_row(db, rec):
+    """Insert one version row from its doc_version record. Idempotent by id.
+    Used by capture-doc, reindex and repair, so all three build the same row."""
+    if db.execute("SELECT 1 FROM memory_item WHERE id=?", (rec["id"],)).fetchone():
+        return False
+    prov = rec.get("provenance") or "agent-said"
+    mtype, conf = PROVENANCE[prov]
+    d = {"name": rec["name"], "version": int(rec["version"]), "kind": rec["kind"],
+         "base": rec.get("base", ""), "sha256": rec["sha256"],
+         "bytes": int(rec.get("bytes", 0))}
+    md = {"provenance": prov, "captured_at": rec["at"], "turn": "",
+          "salience_reason": "doc", "novelty": "doc", "protected": True, "doc": d}
+    if rec.get("source"):
+        md["source"] = rec["source"]
+    db.execute(
+        """INSERT INTO memory_item
+           (id, created, updated, project, session_key, type, content,
+            salience, confidence, metadata, embedding, status,
+            valid_from, learned_at, last_accessed_at, pinned)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 5, ?, ?, NULL, 'confirmed', ?, ?, ?, 0)""",
+        (rec["id"], rec["at"], rec["at"], DOC_PROJECT, rec.get("session", ""), mtype,
+         _doc_content(d, rec["payload"]), conf, json.dumps(md), rec["at"], rec["at"],
+         rec["at"]))
+    return True
+
+
+def _doc_record_from_row(r, md):
+    d = md["doc"]
+    return {"op": "doc_version", "id": r["id"], "at": r["learned_at"],
+            "name": d["name"], "version": d["version"], "kind": d["kind"],
+            "base": d.get("base", ""), "sha256": d["sha256"], "bytes": d.get("bytes", 0),
+            "payload": _doc_payload(r["content"]),
+            "speaker": _SPEAKER_OF.get(md.get("provenance"), "agent"),
+            "provenance": md.get("provenance", "agent-said"),
+            "source": md.get("source", ""), "session": r["session_key"] or ""}
+
+
+def _doc_versions_db(db, name):
+    """[(version, id, kind, payload, sha256, at)] for one doc, oldest first."""
+    rows = db.execute(
+        "SELECT id, content, metadata, learned_at FROM memory_item WHERE project=? "
+        "AND json_extract(metadata, '$.doc.name') = ?", (DOC_PROJECT, name)).fetchall()
+    out = []
+    for r in rows:
+        d = json.loads(r["metadata"])["doc"]
+        out.append((int(d["version"]), r["id"], d["kind"], _doc_payload(r["content"]),
+                    d["sha256"], r["learned_at"]))
+    out.sort()
+    return out
+
+
+def _doc_versions_log(db_path, name, md_dir=""):
+    recs, _bad = _scan_log(md_dir or md_dir_for(db_path), quiet=True)
+    seen, out = set(), []
+    for r, _f, _n in recs:
+        if r.get("op") == "doc_version" and r.get("name") == name and r.get("id") not in seen:
+            seen.add(r["id"])
+            out.append((int(r["version"]), r["id"], r["kind"], r["payload"], r["sha256"],
+                        r.get("at", "")))
+    out.sort()
+    return out
+
+
+def _doc_rebuild(versions, upto=None):
+    """Exact text of version `upto` (default: the newest): the newest snapshot
+    at or before it, then each diff after it, sha256-checked at every step."""
+    if not versions:
+        raise ValueError("no versions")
+    vs = [v for v in versions if upto is None or v[0] <= upto]
+    if not vs or (upto is not None and vs[-1][0] != upto):
+        raise ValueError(f"no version {upto}")
+    for k, v in enumerate(vs):
+        if v[0] != k + 1:
+            raise ValueError(f"version {k + 1} is missing (found v{v[0]})")
+    snap = max(k for k, v in enumerate(vs) if v[2] == "snapshot")
+    text = vs[snap][3]
+    if _sha256(text) != vs[snap][4]:
+        raise ValueError(f"snapshot v{vs[snap][0]} fails its sha256")
+    for v in vs[snap + 1:]:
+        text = doc_patch(text, v[3])
+        if _sha256(text) != v[4]:
+            raise ValueError(f"v{v[0]} fails its sha256 after the diff")
+    return text, vs[-1]
+
+
+def _doc_name_ok(name):
+    name = (name or "").strip()
+    if not name or "\n" in name or "\r" in name or len(name) > 200:
+        raise ValueError("--name must be one line, 1-200 chars (a stable doc id, "
+                         "not a file path)")
+    return name
+
+
+def capture_doc(db_path, name, text, speaker="agent", provenance=None, source="",
+                session="", snapshot_every=None, unit="line"):
+    """Store a document version before a host's doc-write tool writes it.
+
+    Returns {"id", "name", "version", "kind" ("snapshot"|"diff"|"noop"),
+    "noop", "bytes", "sha256", "mirror": {new, trimmed, new_ids, ...}}.
+    Identical text to the newest version stores nothing and returns that
+    version's id. Raises ValueError on a refused provenance or bad input."""
+    name = _doc_name_ok(name)
+    if not isinstance(text, str):
+        raise ValueError("text must be str")
+    text.encode("utf-8")  # raises on lone surrogates: SQLite could not keep them
+    provenance = provenance or SPEAKER_PROVENANCE.get(speaker)
+    if provenance not in PROVENANCE:
+        raise ValueError(f"unknown provenance {provenance}")
+    if speaker == "agent" and provenance not in ("agent-said", "agent-inferred"):
+        raise ValueError(f"REFUSED: speaker=agent cannot claim provenance={provenance}")
+    every = int(snapshot_every or DOC_SNAPSHOT_EVERY)
+    if every < 1:
+        raise ValueError("snapshot_every must be >= 1")
+    if not os.path.exists(db_path):
+        init_db_quiet(db_path)
+    sha = _sha256(text)
+    with writer_lock(db_path):
+        db = connect(db_path)
+        try:
+            vs = _doc_versions_db(db, name)
+            if vs and vs[-1][4] == sha:
+                last = vs[-1]
+                return {"id": last[1], "name": name, "version": last[0], "kind": "noop",
+                        "noop": True, "bytes": len(text.encode("utf-8")),
+                        "sha256": sha, "mirror": {}}
+            version = (vs[-1][0] + 1) if vs else 1
+            kind, payload, base = "snapshot", text, ""
+            if vs:
+                prev, _ = _doc_rebuild(vs)
+                last_snap = max(v[0] for v in vs if v[2] == "snapshot")
+                diff = doc_diff(prev, text, name)
+                if (version - last_snap < every
+                        and len(diff.encode("utf-8")) <= len(text.encode("utf-8"))
+                        and doc_patch(prev, diff) == text):
+                    kind, payload, base = "diff", diff, vs[-1][1]
+            rec = {"op": "doc_version", "id": uuid.uuid4().hex[:24], "at": now_iso(),
+                   "name": name, "version": version, "kind": kind, "base": base,
+                   "sha256": sha, "bytes": len(text.encode("utf-8")), "payload": payload,
+                   "speaker": speaker, "provenance": provenance, "source": source or "",
+                   "session": session or ""}
+            _insert_doc_row(db, rec)
+            db.commit()
+        finally:
+            db.close()
+        _crash("doc_after_commit")
+        log_md(db_path, rec, _doc_display(rec))
+        cfg = {"unit": unit, "provenance": provenance,
+               "source": source or "doc:" + name}
+        mir = _mirror_apply(db_path, "doc:" + name,
+                            file_units(text.encode("utf-8"), unit), cfg,
+                            default_source="doc:" + name, label="doc " + name)
+    return {"id": rec["id"], "name": name, "version": version, "kind": kind,
+            "noop": False, "bytes": rec["bytes"], "sha256": sha, "mirror": mir}
+
+
+def doc_restore(db_path, name, version=None, at_id=None, from_log=False, md_dir=""):
+    """Exact text of a doc version, rebuilt from the DB (or the log alone).
+    Returns (text, (version, id, kind, payload, sha256, at))."""
+    name = _doc_name_ok(name)
+    if from_log:
+        vs = _doc_versions_log(db_path, name, md_dir)
+    else:
+        db = connect(db_path)
+        try:
+            vs = _doc_versions_db(db, name)
+        finally:
+            db.close()
+    if not vs:
+        raise ValueError(f"no doc named {name!r}")
+    if at_id:
+        hit = [v for v in vs if v[1] == at_id or v[1].startswith(at_id)]
+        if len(hit) != 1:
+            raise ValueError(f"--at {at_id}: {'no' if not hit else 'ambiguous'} version id "
+                             f"for {name!r}")
+        version = hit[0][0]
+    return _doc_rebuild(vs, version)
+
+
+def cmd_capture_doc(args):
+    try:
+        if args.file:
+            with open(args.file, "rb") as fh:
+                data = fh.read()
+        else:
+            data = sys.stdin.buffer.read()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            print(f"ERROR: doc text is not UTF-8 ({e})", file=sys.stderr)
+            return 2
+        r = capture_doc(args.db, args.name, text, speaker=args.speaker,
+                        provenance=args.provenance, source=args.source,
+                        session=args.session, snapshot_every=args.snapshot_every,
+                        unit=args.unit)
+    except (ValueError, OSError) as e:
+        msg = str(e)
+        print(msg if msg.startswith("REFUSED") else f"ERROR: {msg}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(r, ensure_ascii=False))
+    elif r["noop"]:
+        print(f"doc {r['name']} unchanged v{r['version']} id={short(r['id'])}")
+    else:
+        print(f"doc {r['name']} v{r['version']} {r['kind']} id={short(r['id'])} "
+              f"bytes={r['bytes']} lines_new={r['mirror'].get('new', 0)} "
+              f"lines_removed={r['mirror'].get('trimmed', 0)}")
+    return 0
+
+
+def cmd_doc_restore(args):
+    if not args.from_log and not os.path.exists(args.db):
+        print(f"no database at {args.db} (use --from-log to rebuild from the log alone)",
+              file=sys.stderr)
+        return 1
+    try:
+        text, v = doc_restore(args.db, args.name, version=args.version, at_id=args.at,
+                              from_log=args.from_log, md_dir=args.md_dir)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    data = text.encode("utf-8")
+    if args.out:
+        tmp = args.out + ".tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, args.out)
+        print(f"restored {args.name} v{v[0]} id={short(v[1])} bytes={len(data)} "
+              f"sha256={v[4]} -> {args.out}", file=sys.stderr)
+    else:
+        sys.stdout.flush()
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    return 0
+
+
+def cmd_doc_list(args):
+    db = connect(args.db)
+    try:
+        rows = db.execute(
+            "SELECT json_extract(metadata, '$.doc.name') AS n, "
+            "json_extract(metadata, '$.doc.version') AS v, "
+            "json_extract(metadata, '$.doc.kind') AS k, "
+            "json_extract(metadata, '$.doc.bytes') AS b, "
+            "json_extract(metadata, '$.doc.sha256') AS s, id, learned_at "
+            "FROM memory_item WHERE project=?", (DOC_PROJECT,)).fetchall()
+    finally:
+        db.close()
+    docs = {}
+    for r in rows:
+        d = docs.setdefault(r["n"], {"name": r["n"], "versions": 0, "snapshots": 0,
+                                     "latest": None})
+        d["versions"] += 1
+        d["snapshots"] += r["k"] == "snapshot"
+        if d["latest"] is None or r["v"] > d["latest"]["version"]:
+            d["latest"] = {"version": r["v"], "id": r["id"], "kind": r["k"],
+                           "bytes": r["b"], "sha256": r["s"], "at": r["learned_at"]}
+    out = sorted(docs.values(), key=lambda d: d["name"])
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    elif not out:
+        print("(no docs)")
+    else:
+        for d in out:
+            lt = d["latest"]
+            print(f"{d['name']}  v{lt['version']}  versions={d['versions']} "
+                  f"snapshots={d['snapshots']} latest={short(lt['id'])} "
+                  f"bytes={lt['bytes']} at={lt['at'][:19]}")
+    return 0
+
+
 def cmd_install(args):
     """One step to primary mode: create or upgrade the store, attach the
     context file(s), mirror the memory file(s), then print the two calls the
@@ -4407,6 +5014,8 @@ def main():
     p.add_argument("--quote-source", default="", help="who the quoted text is from")
     p.add_argument("--no-auto", action="store_true",
                    help="skip the settled-turn distill check for this capture")
+    p.add_argument("--json", action="store_true",
+                   help="print {id, salience, upkeep} (upkeep: what the inline slice did)")
     p.set_defaults(fn=cmd_capture)
 
     p = sub.add_parser("search")
@@ -4565,6 +5174,38 @@ def main():
     p.add_argument("--pin-pattern", default=None, help=argparse.SUPPRESS)  # removed in 6.1.0
     p.set_defaults(fn=cmd_install)
 
+    p = sub.add_parser("capture-doc",
+                       help="6.1: store a doc version (snapshot or unified diff) before "
+                            "a doc-write tool writes it; text from --file or stdin")
+    p.add_argument("--name", required=True, help="stable doc identity (not a file path)")
+    p.add_argument("--file", default="", help="read the text from here (default: stdin)")
+    p.add_argument("--speaker", default="agent", choices=list(SPEAKER_PROVENANCE))
+    p.add_argument("--provenance", choices=list(PROVENANCE))
+    p.add_argument("--source", default="", help="who wrote it (default doc:<name>)")
+    p.add_argument("--session", default="")
+    p.add_argument("--snapshot-every", type=int, default=None,
+                   help=f"full snapshot every N versions (default {DOC_SNAPSHOT_EVERY}, "
+                        "env MEMORYKIT_DOC_SNAPSHOT_EVERY)")
+    p.add_argument("--unit", choices=["line", "paragraph"], default="line",
+                   help="what one mirrored, recallable node is")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_capture_doc)
+
+    p = sub.add_parser("doc-restore", help="6.1: rebuild a doc version byte for byte")
+    p.add_argument("--name", required=True)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--version", type=int, default=None)
+    g.add_argument("--at", default="", help="a version id (or a 6+ char prefix)")
+    p.add_argument("--out", default="", help="write here (atomic); default stdout")
+    p.add_argument("--from-log", action="store_true",
+                   help="rebuild from the markdown log alone, ignoring the DB")
+    p.add_argument("--md-dir", default="")
+    p.set_defaults(fn=cmd_doc_restore)
+
+    p = sub.add_parser("doc-list", help="6.1: docs stored by capture-doc")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_doc_list)
+
     p = sub.add_parser("tail", help="next-turn tail check: state and unacknowledged findings")
     p.add_argument("--ack", action="store_true", help="acknowledge (clear) the findings; logged")
     p.set_defaults(fn=cmd_tail)
@@ -4585,6 +5226,8 @@ def main():
     p.add_argument("--quote", default="")
     p.add_argument("--protected", action="store_true")
     p.add_argument("--no-upkeep", action="store_true")
+    p.add_argument("--json", action="store_true",
+                   help="print {stored, ids, upkeep} (upkeep: what the inline slice did)")
     p.set_defaults(fn=cmd_post_turn)
 
     p = sub.add_parser("upkeep", help="run N bounded upkeep steps now (never required)")
@@ -4645,7 +5288,8 @@ def main():
 
     args = ap.parse_args()
     if args.cmd not in ("init", "reindex", "doctor", "version", "upgrade",
-                        "pre-turn", "post-turn", "install") and not os.path.exists(args.db):
+                        "pre-turn", "post-turn", "install", "capture-doc",
+                        "doc-restore") and not os.path.exists(args.db):
         print(f"no database at {args.db} — run `init` first", file=sys.stderr)
         return 1
     if not _REPLAYING and os.path.exists(args.db) and args.cmd not in ("upgrade", "install"):
@@ -4660,7 +5304,8 @@ def main():
         return args.fn(args)
 
 
-READ_ONLY_CMDS = ("get", "health", "bench", "doctor", "version", "correlate")
+READ_ONLY_CMDS = ("get", "health", "bench", "doctor", "version", "correlate",
+                  "doc-restore", "doc-list")
 SHORT_ID = int(os.environ.get("MEMORYKIT_SHORT_ID", "10"))
 
 

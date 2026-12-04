@@ -2,6 +2,44 @@
 
 ## 6.1.0
 
+From Miso's week report (2026-12-04):
+
+- **`capture-doc`** (Miso's week report: "update_doc edits are not
+  auto-captured... the db alone cannot restore the doc"). `capture-doc --name
+  DOC [--file PATH | stdin] [--speaker --provenance --source --session]
+  [--snapshot-every N] [--json]` and the Python `capture_doc(db, name, text,
+  ...)`. First capture of a name: full snapshot row; later captures: a unified
+  diff row (GNU format, including "\ No newline at end of file") against the
+  previous version; a full snapshot every 20 versions (configurable, also
+  `MEMORYKIT_DOC_SNAPSHOT_EVERY`) or whenever the diff is larger than the text.
+  Identical text is a no-op returning the existing id. The doc's lines are
+  mirrored as nodes under `doc:<name>` exactly like `watch-file`, so recall
+  finds doc content and lines removed later stay recallable (flagged
+  `source_present=0`). `doc-restore --name DOC [--version N | --at ID] [--out
+  PATH] [--from-log]` rebuilds the exact bytes from the newest snapshot at or
+  before that version plus the diffs after it, checking a sha256 at every step,
+  from the DB or from the markdown log alone. `doc-list` lists docs. Versions
+  are logged as `doc_version` records: `reindex` and `repair` rebuild them, the
+  tail check and `health` drift counts cover them. Version rows (project `doc`)
+  are kept out of search, distill, gc and dedup; recall goes through the
+  mirrored lines.
+- **Inline upkeep is reported** (Miso's week report: "a distill that happens
+  inside a capture is reported nowhere; the next upkeep honestly says 0").
+  When `capture` or `post-turn` runs its bounded upkeep slice, the slice's
+  `distilled`, `wiped`, `quarantined`, `merged` and `ids` are returned
+  (`post_turn()` returns a list with `.upkeep`; new Python `capture()` returns
+  `{id, salience, upkeep}`; `capture --json` / `post-turn --json` print it), a
+  slice that changed anything writes one stderr line and an `upkeep_inline`
+  log record with every id (`reindex` ignores it), and `upkeep` (`last_inline`)
+  and `health` (`upkeep_inline_last`) show the last inline slice.
+- **Ids, not counts** (same report): tail `unfinished_turn` findings name the
+  rows written since the last receipt; `tail_drift` records, `tail_ack`,
+  `tail` (`turns_watched[].ids`), `tail_last.new_ids` and the `health` tail note
+  carry ids; `repair` and `reindex` skip lines name the record's ids;
+  unparseable log lines name the id still readable in a torn record
+  (`health.unparseable_log_ids`); the backlog `reconcile` record names the
+  distilled and wiped ids.
+
 - Removed `--pin-pattern` from `attach`, `watch-file` and `install` (and from
   install.sh). Auto-pinning lines that match a marker regex was one host's
   convention (a `[PIN]` tag in its memory file), not a memory feature, so it
