@@ -65,6 +65,19 @@ and prints the two calls the host must make each turn (`pre-turn --pins
   block. A unit the host removes keeps its node, flagged `source_present=0`,
   and stays recallable; the block labels it "trimmed from F". memorykit never
   deletes, asks for, or performs truncation of host files.
+* **`capture-doc --name DOC`** (6.1): for an agent that edits a document
+  through a tool (`update_doc` and the like), call it with the new full text
+  (stdin or `--file`) right BEFORE the doc-write tool runs. The first capture
+  stores a full snapshot; later ones store a unified diff against the previous
+  version, with a fresh snapshot every 20 versions (`--snapshot-every N`,
+  `MEMORYKIT_DOC_SNAPSHOT_EVERY`) or whenever the diff would be larger than the
+  text. Identical text is a no-op that returns the existing id. The doc's lines
+  are mirrored as nodes like `watch-file`, so recall finds doc content, and a
+  line a later version removed stays recallable. `doc-restore --name DOC
+  [--version N | --at ID] [--out PATH] [--from-log]` rebuilds any version byte
+  for byte from the DB, or from the markdown log alone, with a sha256 check at
+  every step; `doc-list` lists docs. Versions survive `reindex`.
+  Python: `memorykit.capture_doc(db_path, name, text, speaker="agent", source="", session="")`.
 * Optional: `adapters/pin_marker.py` pins every line of a file that matches a
   marker regex, for hosts that mark pins in the file itself (not part of core).
 
@@ -149,6 +162,15 @@ it off. Call pre-turn once per turn (`--no-tail` for extra recall calls), and
 call post-turn even when a turn has nothing to store, so the turn counts as
 finished. Details: DESIGN.md, "The next-turn tail check".
 
+**Upkeep inside a call is reported (6.1).** When `capture` or `post-turn`
+runs its bounded upkeep slice, the slice's `distilled`, `wiped`,
+`quarantined`, `merged` and their `ids` come back in the return value
+(`post_turn(...).upkeep`, `capture(...)["upkeep"]`, and `--json` output). A
+slice that changed anything also writes one stderr line and an `upkeep_inline`
+log record naming every id (reindex ignores it). `upkeep` and `health` show the
+last inline slice, so an `upkeep` that says 0 right after rows were distilled
+is explained.
+
 Provenance is enforced, not advisory: an agent cannot store its own words as
 `user-said` or `tool-observed`.
 
@@ -172,10 +194,11 @@ running it twice is harmless. Then delete any cron or end-of-day call to
 | `attach`, `detach` | 6.0: keep (or remove) the managed block in a file the host injects. |
 | `pin`, `unpin` | 6.0: always-in-view entries, exempt from gc/dedup/merge/quarantine. |
 | `watch-file` | 6.0: mirror a host memory file; trimmed lines are kept (`--stop` to stop). |
+| `capture-doc`, `doc-restore`, `doc-list` | 6.1: version a document before a doc-write tool writes it (snapshot + unified diffs); restore any version byte for byte from the DB or the log alone. |
 | `post-turn` | End-of-turn store. `--jsonl` reads a batch on stdin; or `--speaker/--text`. `--no-upkeep` skips the upkeep slice. |
 | `tail` | The tail check's last run and unacknowledged findings. `--ack` clears them (logged). |
 | `upgrade` | In-place migration from any 4.x or 5.x database (backs up first). |
-| `upkeep` | Run N upkeep slices now. Never required. |
+| `upkeep` | Run N upkeep slices now. Never required. Prints counts, `ids`, and `last_inline`: what the last slice inside a capture or post-turn did (6.1). |
 | `init`, `capture`, `search`, `get` | The lower-level primitives the hooks are built on. |
 | `supersede`, `feedback`, `promote`, `relate`, `weigh`, `merge`, `quarantine` | Corrections and graph operations; all reversible. |
 | `gc`, `dedup`, `sleep`, `end-session` | Full-table passes from 4.x. Kept for manual audits; never required. |

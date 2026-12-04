@@ -96,6 +96,21 @@ No runtime hook; the agent (or its wrapper) runs a command every turn.
    and put stdout in context: pins first, then the hits, one terse line each.
 3. Every turn, last thing: `post-turn --jsonl`, both sides of the turn.
 
+### Agents that write documents through a tool (6.1)
+If the agent edits a document with a tool (`update_doc`, `write_file` to a
+doc, a CMS call), call capture-doc with the new full text immediately BEFORE
+that tool runs, every time:
+
+    printf '%s' "$NEW_TEXT" | memorykit --db DB capture-doc --name "<stable doc id>" \
+        --speaker agent --source <agent> --session <session>
+
+`--name` is the doc's stable identity (not a file path that may move). The
+first capture is a full snapshot, later ones unified diffs (a snapshot every 20
+or when the diff is bigger than the text); identical text is a no-op. Capture
+rows of turns are summaries and cannot rebuild a doc; this can:
+`doc-restore --name DOC [--version N | --at ID] --out PATH` (add `--from-log`
+to use the markdown log alone). Python: `memorykit.capture_doc(db, name, text, speaker="agent")`.
+
 ### Rules for both
 - One DB per attached file (one block per file). Several files per DB are fine.
 - memorykit never deletes or truncates host files. It writes only between its
@@ -127,7 +142,8 @@ No runtime hook; the agent (or its wrapper) runs a command every turn.
 `python3 test_memorykit.py` runs the suite in vector mode (if fastembed is
 installed) then keyword mode; `python3 test_v5.py` runs the per-turn,
 crash and upgrade checks; `python3 test_v6.py` runs the primary-mode checks
-(attach, pins, watch-file, 5.0.8 upgrade, concurrency, a 77 KB end-to-end).
+(attach, pins, watch-file, 5.0.8 upgrade, concurrency, a 77 KB end-to-end);
+`python3 test_v61_miso.py` runs the 6.1 capture-doc and inline-upkeep checks.
 
 ## Files
 memorykit.py (engine) · schema.sql · config.example.json · install.sh ·
