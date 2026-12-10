@@ -1,5 +1,49 @@
 # Changelog
 
+## 6.2.0
+
+From an iLands agent's review (goal: universal plug and play for hosts that
+cannot inject or mount files). New commands, so a minor bump; no schema change.
+
+- **`brief --query X [--chars 400] [--limit 8]`**: strictly read-only recall in
+  one shell call, on any store, with no attach or install. The DB is opened
+  `mode=ro` (falls back to `immutable=1`); no repair, capture, upkeep, journal
+  replay, migration, id expansion, writer lock, access-stat bump or cache fill.
+  Prints at most `--chars` of source lines ranked by the existing hybrid
+  search, each with a ref: `file:line` for mirrored file lines (the current
+  line, read from the live file; else the line stored at ingest; else the path
+  alone), `doc:<name>:<line>` for capture-doc lines, `source/session#id` for
+  rows with no file origin. Exit 0 with hits; exit 1 with one line telling
+  "absent from the corpus" from "in the corpus but did not rank"; exit 2 with
+  no database. A vector-only match needs cosine >= `MEMORYKIT_BRIEF_COS`
+  (default 0.75, the correlate floor) so an unknown term is a miss, not the
+  nearest unrelated row. Documented as the universal zero-mount hook;
+  `attach` / `install --primary` stay as the option for hosts that inject files.
+- **`coverage [PATHS] [--query X] [--json]`**: read-only report of what a
+  corpus cannot answer: files, bytes, rows, distinct proper nouns (capitalized
+  non-sentence-start, non-stopword tokens), quoted lines (quotes, `Name:` and
+  "X said" lines; in a DB, verbatim user turns), date mentions, speakers,
+  sources, and a `thin:` verdict naming each gap ("0 quoted lines: verbatim
+  recall impossible", few proper nouns, no dates, no speakers, under 2 KB,
+  empty). With no paths it reads the DB's live rows. `--query X` adds exact and
+  case-insensitive counts. Printed once on stderr (stdout unchanged) before
+  the first index of a corpus: `watch-file` of a newly watched file, the first
+  `capture-doc` of a name, `reindex`, `backfill`. `MEMORYKIT_COVERAGE=0`
+  turns the automatic print off.
+- **file:line provenance**: mirrored rows (`watch-file`, `install --primary`,
+  `capture-doc`) store the unit's 1-based line in `metadata.mirror.line` (and
+  `unit` when not `line`); the log record carries it, so `reindex` keeps it.
+  It lives in the metadata JSON, so no schema change and no migration: rows
+  written by 6.1 and earlier have no stored line and `brief` resolves it from
+  the live file, falling back to the path, then to source/session.
+- `search_rows(..., readonly=True)` reads the lex/vec caches if present and
+  never creates or fills them.
+- Tests: new test_v62.py (coverage thin/rich/DB/--query, the automatic print
+  and its off switch, brief refs, bounds, absent vs unranked hints, read-only
+  byte-identical store, capture-doc refs, reindex keeps lines, empty and thin
+  corpora, 6.1.0 -> 6.2.0 upgrade with pins and 0 rows lost), keyword and
+  vector modes.
+
 ## 6.1.0
 
 From Miso's week report (2026-12-04):

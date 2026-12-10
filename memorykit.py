@@ -82,7 +82,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "6.1.0"
+VERSION = "6.2.0"
 SCHEMA_VERSION = 6
 
 # Provenance -> (entry type, default confidence). Agent-originated content
@@ -815,11 +815,21 @@ def _cache_tables(db):
     db.execute("CREATE TABLE IF NOT EXISTS vec_cache (id TEXT PRIMARY KEY, v BLOB)")
 
 
-def _doc_tokens(db, rows):
+def _cache_read(db, sql, readonly):
+    """Read a derived cache; readonly callers (6.2 brief) never create it."""
+    if not readonly:
+        _cache_tables(db)
+    try:
+        return dict(db.execute(sql))
+    except sqlite3.OperationalError:
+        return {}
+
+
+def _doc_tokens(db, rows, readonly=False):
     """Per-row lexical tokens, cached by id (entry text never changes after
-    capture). Derived data: safe to drop, refilled on demand, never logged."""
-    _cache_tables(db)
-    have = dict(db.execute("SELECT id, toks FROM lex_cache"))
+    capture). Derived data: safe to drop, refilled on demand, never logged.
+    readonly=True reads the cache if it exists and never writes it."""
+    have = _cache_read(db, "SELECT id, toks FROM lex_cache", readonly)
     out, new = [], []
     for r in rows:
         t = have.get(r["id"])
@@ -827,13 +837,13 @@ def _doc_tokens(db, rows):
             t = " ".join(_tokens(_body(r["content"])))
             new.append((r["id"], t))
         out.append(t.split() if t else [])
-    if new:
+    if new and not readonly:
         db.executemany("INSERT OR REPLACE INTO lex_cache VALUES (?, ?)", new)
         db.commit()
     return out
 
 
-def _doc_sims(db, rows, qvec):
+def _doc_sims(db, rows, qvec, readonly=False):
     """Cosine of every row to the query. With numpy (always present when the
     embedder is), vectors are cached as normalized float32 blobs and scored
     in one matrix product; otherwise falls back to pure Python."""
@@ -841,8 +851,7 @@ def _doc_sims(db, rows, qvec):
         import numpy as np
     except ImportError:
         return [cosine(qvec, v) if (v := load_vec(r)) else 0.0 for r in rows]
-    _cache_tables(db)
-    have = dict(db.execute("SELECT id, v FROM vec_cache"))
+    have = _cache_read(db, "SELECT id, v FROM vec_cache", readonly)
     dim = len(qvec)
     mat = np.zeros((len(rows), dim), dtype=np.float32)
     new = []
@@ -861,7 +870,7 @@ def _doc_sims(db, rows, qvec):
             mat[i] = a
         elif len(blob) == dim * 4:
             mat[i] = np.frombuffer(blob, dtype=np.float32)
-    if new:
+    if new and not readonly:
         db.executemany("INSERT OR REPLACE INTO vec_cache VALUES (?, ?)", new)
         db.commit()
     q = np.asarray(qvec, dtype=np.float32)
@@ -886,7 +895,7 @@ def _source_of(r):
         return ""
 
 
-def search_rows(db, query, limit, source=""):
+def search_rows(db, query, limit, source="", readonly=False):
     """Hybrid retrieval, live rows only.
 
     relevance = (1-w) * minmax(cosine) + w * minmax(BM25), where w is how much
@@ -904,7 +913,7 @@ def search_rows(db, query, limit, source=""):
     vecs = embed_texts([query[:4000]])
     qvec = vecs[0] if vecs else None
     qt = _tokens(query)
-    docs = _doc_tokens(db, rows)
+    docs = _doc_tokens(db, rows, readonly)
     lex, idf = _bm25(qt, docs)
     best = max(range(len(rows)), key=lambda i: lex[i])
     tot = sum(idf.values()) or 1.0
@@ -912,7 +921,7 @@ def search_rows(db, query, limit, source=""):
     w = cover ** 2
     sims = None
     if qvec:
-        sims = _doc_sims(db, rows, qvec)
+        sims = _doc_sims(db, rows, qvec, readonly)
     if sims and any(sims):
         sn, ln = _minmax(sims), _minmax(lex) if max(lex) > 0 else [0.0] * len(lex)
         rel = [(1 - w) * a + w * b for a, b in zip(sn, ln)]
@@ -1311,6 +1320,9 @@ def cmd_backfill(args):
     if not rows:
         print("nothing to backfill")
         return 0
+    coverage_notice([_row_unit(r) for r in db.execute(
+        "SELECT * FROM memory_item WHERE embedding IS NULL AND project != 'doc'")],
+        "backfill")
     vecs = embed_texts([(r["content"] or "")[:4000] for r in rows])
     if vecs is None:
         print("no embedder installed — pip install fastembed, then retry",
@@ -3068,6 +3080,9 @@ def cmd_reindex(args):
         for i in lost:
             print(f"dropping {i} (not in log)", file=sys.stderr)
         os.remove(args.db)
+    coverage_notice(text_units([r.get("text") or (r.get("payload") if r.get("kind") == "snapshot"
+                                                  else "") for r, _, _ in records
+                                if r.get("op") in ROW_OPS], "log"), "reindex", len(files))
     init_db(args.db)
     _REPLAYING = True
     counts = {}
@@ -3966,6 +3981,33 @@ def file_units(data, unit="line"):
     return out
 
 
+def unit_lines(data, unit="line"):
+    """6.2: {hash: 1-based line} of each unit file_units() yields (the first
+    line of a paragraph). The block is blanked, not cut, so numbers match the
+    file. Best effort: a unit not found here simply has no line."""
+    for a, z in reversed(_skip_spans(data)):
+        data = data[:a] + re.sub(rb"[^\n]", b" ", data[a:z]) + data[z:]
+    text = data.decode("utf-8", errors="replace")
+    out = {}
+    if unit == "paragraph":
+        pos = 0
+        for m in re.finditer(r"\n[ \t]*\n|\Z", text):
+            part = text[pos:m.start()]
+            lead = len(part) - len(part.lstrip("\n \t"))
+            n = _norm_unit(part)
+            if n:
+                out.setdefault(_sha1(n)[:20], text.count("\n", 0, pos + lead) + 1)
+            pos = m.end()
+            if m.start() == len(text):
+                break
+    else:
+        for i, p in enumerate(text.splitlines(), 1):
+            n = _norm_unit(p)
+            if n:
+                out.setdefault(_sha1(n)[:20], i)
+    return out
+
+
 def mirror_id(path, h):
     return _sha1(f"mirror\0{path}\0{h}")[:24]
 
@@ -3981,14 +4023,15 @@ def ingest_file(db_path, path, cfg):
             data = fh.read()
     except FileNotFoundError:
         return {"missing": True}
-    return _mirror_apply(db_path, path, file_units(data, cfg.get("unit", "line")), cfg,
+    unit = cfg.get("unit", "line")
+    return _mirror_apply(db_path, path, file_units(data, unit), cfg,
                          echo_key="v6_block:" + path,
                          default_source="file:" + os.path.basename(path),
-                         label=os.path.basename(path))
+                         label=os.path.basename(path), lines=unit_lines(data, unit))
 
 
 def _mirror_apply(db_path, path, units, cfg, echo_key=None, default_source="",
-                  label=""):
+                  label="", lines=None):
     """The mirror step shared by watch-file and capture-doc: `units` ({hash:
     text}) is the whole current content of `path` (a file path, or
     "doc:<name>" for capture-doc). Caller holds the writer lock."""
@@ -4014,10 +4057,14 @@ def _mirror_apply(db_path, path, units, cfg, echo_key=None, default_source="",
         for k, (h, t) in enumerate(new):
             eid = mirror_id(path, h)
             sal = salience_heuristic(t)
+            mir = {"path": path, "hash": h}
+            if lines and lines.get(h):  # 6.2: file:line provenance for brief
+                mir["line"] = lines[h]
+                if cfg.get("unit", "line") != "line":
+                    mir["unit"] = cfg.get("unit")
             md = {"provenance": prov, "captured_at": at, "turn": "",
                   "salience_reason": "heuristic", "novelty": "mirror",
-                  "source": src, "protected": True,
-                  "mirror": {"path": path, "hash": h}}
+                  "source": src, "protected": True, "mirror": mir}
             cur = db.execute(
                 """INSERT OR IGNORE INTO memory_item
                    (id, created, updated, project, session_key, type, content,
@@ -4035,7 +4082,7 @@ def _mirror_apply(db_path, path, units, cfg, echo_key=None, default_source="",
                               "session": "", "turn": "", "supersedes": [],
                               "supersession_key": "", "parents": [], "protected": True,
                               "novelty": "mirror", "source": src, "quote": {},
-                              "pinned": False, "mirror": {"path": path, "hash": h}},
+                              "pinned": False, "mirror": dict(mir)},
                              f"[mirror {label}] {t}"))
             else:
                 db.execute("UPDATE memory_item SET source_present=1 WHERE id=?", (eid,))
@@ -4459,6 +4506,16 @@ def cmd_watch_file(args):
     except (ValueError, re.error) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
+    try:
+        db = connect(args.db)
+        known = set(state_get(db, "v6_watch", {}) or {})
+        db.close()
+    except sqlite3.Error:
+        known = set()
+    first = [f for f in files if f not in known and os.path.exists(f)]
+    if first:  # 6.2: what this corpus cannot answer, once, before its first index
+        units, nf = path_units(first)
+        coverage_notice(units, "watch-file", nf)
     for f in files:
         _set_reg(args.db, "v6_watch", f, cfg, "watch")
     res = v6_turn(args.db, "", render=False)
@@ -4807,7 +4864,8 @@ def capture_doc(db_path, name, text, speaker="agent", provenance=None, source=""
                "source": source or "doc:" + name}
         mir = _mirror_apply(db_path, "doc:" + name,
                             file_units(text.encode("utf-8"), unit), cfg,
-                            default_source="doc:" + name, label="doc " + name)
+                            default_source="doc:" + name, label="doc " + name,
+                            lines=unit_lines(text.encode("utf-8"), unit))
     return {"id": rec["id"], "name": name, "version": version, "kind": kind,
             "noop": False, "bytes": rec["bytes"], "sha256": sha, "mirror": mir}
 
@@ -4847,6 +4905,8 @@ def cmd_capture_doc(args):
         except UnicodeDecodeError as e:
             print(f"ERROR: doc text is not UTF-8 ({e})", file=sys.stderr)
             return 2
+        if not _doc_known(args.db, args.name):  # 6.2: first index of this doc
+            coverage_notice([(text, "doc:" + args.name, "")], f"doc {args.name}", 1)
         r = capture_doc(args.db, args.name, text, speaker=args.speaker,
                         provenance=args.provenance, source=args.source,
                         session=args.session, snapshot_every=args.snapshot_every,
@@ -4927,6 +4987,380 @@ def cmd_doc_list(args):
                   f"snapshots={d['snapshots']} latest={short(lt['id'])} "
                   f"bytes={lt['bytes']} at={lt['at'][:19]}")
     return 0
+
+
+# ------------------------------------------- 6.2: coverage and brief
+#
+# Universal plug and play for hosts that can neither inject nor mount files.
+# `coverage` says what a corpus CANNOT answer before anyone blames the index;
+# `brief` is one read-only shell call that returns ranked source lines with
+# file:line refs. Neither writes, repairs, captures, runs upkeep or takes the
+# writer lock.
+
+COVERAGE_AUTO = os.environ.get("MEMORYKIT_COVERAGE", "1") != "0"
+BRIEF_CHARS = 400
+BRIEF_LIMIT = 8
+# A vector-only match (no query word in the row) counts as a brief hit only at
+# or above this cosine; bge-small scores unrelated English around 0.45-0.6.
+BRIEF_MIN_COS = float(os.environ.get("MEMORYKIT_BRIEF_COS", str(CORRELATE_COSINE_MIN)))
+
+_CAP_TOK = re.compile(r"[A-Za-z\u00C0-\u024F][\w'\u2019-]*")
+_SENT_END = re.compile(r"[.!?:;\u2026]['\")\]\u201d\u2019]*$")
+_MONTHS = ("january february march april may june july august september october "
+           "november december jan feb mar apr jun jul aug sep sept oct nov dec").split()
+_DAYS = ("monday tuesday wednesday thursday friday saturday sunday "
+         "mon tue tues wed thu thur thurs fri sat sun").split()
+_NOT_NAMES = STOPWORDS | frozenset(_MONTHS) | frozenset(_DAYS) | frozenset(
+    "yes no not ok okay hi hello hey thanks thank please today tomorrow yesterday "
+    "tonight note notes todo done fact rule user agent tool none true false null "
+    "nothing everything something anything everyone someone nobody let".split())
+_DATE_RE = re.compile(
+    r"\b(?:\d{4}-\d{2}-\d{2}"
+    r"|\d{1,2}/\d{1,2}/\d{2,4}"
+    r"|(?:" + "|".join(_MONTHS) + r")\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?"
+    r"|\d{1,2}(?:st|nd|rd|th)?\s+(?:" + "|".join(_MONTHS) + r")\b(?:,?\s+\d{4})?"
+    r"|(?:" + "|".join(_DAYS[:7]) + r")"
+    r"|(?:19|20)\d{2})\b", re.I)
+_QUOTE_RE = re.compile(r'"[^"\n]{3,}"|\u201c[^\u201d\n]{3,}\u201d|(?<!\w)\'[^\'\n]{6,}\'(?!\w)')
+_ATTRIB_RE = re.compile(
+    r"^\s*(?:[-*+>]\s*)?(?:\*\*|__)?([A-Z][\w.'\u2019-]*(?:\s[A-Z][\w.'\u2019-]*){0,2})"
+    r"(?:\*\*|__)?\s*:\s+\S")
+_SAID_RE = re.compile(r"\b([A-Z][\w'\u2019-]+)\s+(?:said|says|asked|asks|wrote|writes|"
+                      r"replied|replies|told|tells)\b")
+
+
+def _proper_nouns(line, acc):
+    """Capitalized tokens that are not a sentence start and not a function
+    word: a cheap, dependency-free stand-in for named entities."""
+    toks = list(_CAP_TOK.finditer(line))
+    lead = _UNIT_LEAD.match(line)
+    start_at = lead.end() if lead else 0
+    prev_end = None
+    for k, m in enumerate(toks):
+        w = m.group(0).strip("'\u2019-")
+        gap = line[prev_end:m.start()].strip() if prev_end is not None else ""
+        first = k == 0 or m.start() <= start_at
+        prev_end = m.end()
+        if not w or first or _SENT_END.search(gap):
+            continue  # empty, or the first word of a line or sentence
+        if not w[0].isupper() or len(w) < 2 or w.lower() in _NOT_NAMES:
+            continue
+        acc.add(w.lower())
+
+
+def coverage_stats(units, query=""):
+    """units: [(text, origin, speaker)] where origin is a file / source name and
+    speaker an attributed speaker or "". Returns the coverage dict."""
+    files, sources, speakers, nouns = set(), set(), set(), set()
+    nbytes = rows = quoted = dates = lines = 0
+    q = (query or "").strip()
+    q_exact = q_ci = 0
+    q_rows = 0
+    ql = q.lower()
+    for text, origin, speaker in units:
+        text = text or ""
+        rows += 1
+        nbytes += len(text.encode("utf-8"))
+        if origin:
+            sources.add(origin)
+            if not origin.startswith(("source:", "session:")):
+                files.add(origin.split("#", 1)[0])
+        if speaker:
+            speakers.add(speaker.lower())
+        row_quoted = bool(speaker)
+        for ln in text.splitlines():
+            if not ln.strip():
+                continue
+            lines += 1
+            a = _ATTRIB_RE.match(ln)
+            s = _SAID_RE.search(ln)
+            if a and a.group(1).lower() not in _NOT_NAMES:
+                speakers.add(a.group(1).lower())
+            if s and s.group(1).lower() not in _NOT_NAMES:
+                speakers.add(s.group(1).lower())
+            if _QUOTE_RE.search(ln) or (a and a.group(1).lower() not in _NOT_NAMES) or s:
+                quoted += 1
+                row_quoted = False  # counted through its lines already
+            dates += len(_DATE_RE.findall(ln))
+            _proper_nouns(ln, nouns)
+        if row_quoted:
+            quoted += 1  # a verbatim turn attributed to its speaker by metadata
+        if q:
+            ce = text.count(q)
+            cc = text.lower().count(ql)
+            q_exact += ce
+            q_ci += cc
+            q_rows += 1 if cc else 0
+    out = {"files": len(files), "bytes": nbytes, "rows": rows, "lines": lines,
+           "proper_nouns": len(nouns), "quoted_lines": quoted, "date_mentions": dates,
+           "speakers": len(speakers), "sources": len(sources)}
+    thin = []
+    if not rows or not nbytes:
+        thin.append("empty: nothing to recall")
+    else:
+        if quoted == 0:
+            thin.append("0 quoted lines: verbatim recall impossible")
+        if len(nouns) <= 2:
+            thin.append(f"{len(nouns)} proper noun{'s' if len(nouns) != 1 else ''}: "
+                        "names, places and products mostly absent")
+        if dates == 0:
+            thin.append("0 dates: when-questions unanswerable")
+        if not speakers:
+            thin.append("no speakers: who-said-what unanswerable")
+        if nbytes < 2048:
+            thin.append("under 2 KB: very little to search")
+    out["thin"] = thin
+    out["verdict"] = "thin" if thin else "ok"
+    if q:
+        out["query"] = {"term": q, "exact": q_exact, "case_insensitive": q_ci,
+                        "rows": q_rows,
+                        "verdict": "absent: the corpus never had it" if not q_ci else
+                        "present: if search misses it, ranking is the gap"}
+    return out
+
+
+def _kb(n):
+    return f"{n} B" if n < 1024 else (f"{n / 1024:.0f} KB" if n < 1024 * 1024
+                                      else f"{n / 1048576:.1f} MB")
+
+
+def coverage_line(c, label=""):
+    """The token-lean one-line (or two-line, with --query) human form."""
+    pn = c["proper_nouns"]
+    s = (f"{label}{c['files']} file{'s' if c['files'] != 1 else ''}, {_kb(c['bytes'])}, "
+         f"{c['rows']} rows, {pn} proper noun{'s' if pn != 1 else ''}, "
+         f"{c['quoted_lines']} quoted lines, {c['date_mentions']} dates, "
+         f"{c['speakers']} speakers, {c['sources']} sources; "
+         + ("thin: " + "; ".join(c["thin"]) if c["thin"] else "ok"))
+    if "query" in c:
+        q = c["query"]
+        s += (f"\nquery {q['term']!r}: {q['exact']} exact, {q['case_insensitive']} "
+              f"case-insensitive in {q['rows']} rows ({q['verdict']})")
+    return s
+
+
+def connect_ro(db_path):
+    """Read-only connection: no migrate, no WAL switch, no writes possible.
+    Falls back to immutable=1 when a read-only WAL open is refused (e.g. no
+    -shm and a read-only directory)."""
+    from urllib.parse import quote
+    p = quote(os.path.abspath(db_path))
+    for mode in ("mode=ro", "mode=ro&immutable=1"):
+        try:
+            db = sqlite3.connect(f"file:{p}?{mode}", uri=True, timeout=10)
+            db.row_factory = sqlite3.Row
+            db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return db
+        except sqlite3.OperationalError:
+            continue
+    raise sqlite3.OperationalError(f"cannot open {db_path} read-only")
+
+
+def _row_unit(r):
+    """(text, origin, speaker) of one DB row for coverage."""
+    try:
+        md = json.loads(r["metadata"] or "{}")
+    except (json.JSONDecodeError, TypeError):
+        md = {}
+    mir = md.get("mirror") or {}
+    if mir.get("path"):
+        origin = mir["path"]
+    elif md.get("source"):
+        origin = "source:" + str(md["source"])
+    else:
+        origin = "session:" + str(_col(r, "session_key") or "")
+    prov = md.get("provenance", "")
+    speaker = ""
+    if prov == "user-said" and not mir:
+        speaker = str(md.get("source") or "user")  # a verbatim user turn
+    if (md.get("quote") or {}).get("text"):
+        speaker = speaker or str((md.get("quote") or {}).get("source") or "quote")
+    return (_body(r["content"]), origin, speaker)
+
+
+def db_units(db):
+    try:
+        return [_row_unit(r) for r in live_rows(db)]
+    except sqlite3.OperationalError:
+        return []  # not initialized: an empty corpus
+
+
+def path_units(paths, unit="line"):
+    """Source files (or every .md/.txt/.markdown/.jsonl under a directory)."""
+    out, files = [], []
+    for p in paths:
+        p = _abs(p)
+        if os.path.isdir(p):
+            for root, _, fs in os.walk(p):
+                files += [os.path.join(root, f) for f in sorted(fs)
+                          if f.lower().endswith((".md", ".txt", ".markdown", ".jsonl"))]
+        elif os.path.exists(p):
+            files.append(p)
+    for f in sorted(set(files)):
+        try:
+            with open(f, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        txt = data.decode("utf-8", errors="replace")
+        out.append((txt, f, ""))
+    return out, len(set(files))
+
+
+def text_units(texts, origin):
+    return [(t, origin, "") for t in texts if t]
+
+
+def coverage_notice(units, label, nfiles=None):
+    """The automatic pre-index print: one stderr line, never stdout, so no
+    caller that parses stdout changes. MEMORYKIT_COVERAGE=0 turns it off."""
+    if not COVERAGE_AUTO or _REPLAYING:
+        return None
+    try:
+        c = coverage_stats(units)
+        if nfiles is not None:
+            c["files"] = nfiles
+        print("memorykit coverage: " + coverage_line(c, f"{label}: "), file=sys.stderr)
+        return c
+    except Exception as e:  # a report must never cost an ingest
+        print(f"memorykit coverage: skipped ({e})", file=sys.stderr)
+        return None
+
+
+def cmd_coverage(args):
+    if args.paths:
+        units, nfiles = path_units(args.paths)
+        label = "files"
+    else:
+        if not os.path.exists(args.db):
+            print(f"no database at {args.db}", file=sys.stderr)
+            return 1
+        db = connect_ro(args.db)
+        try:
+            units = db_units(db)
+        finally:
+            db.close()
+        nfiles = None
+        label = "db"
+    c = coverage_stats(units, args.query or "")
+    if nfiles is not None:
+        c["files"] = nfiles
+    c["corpus"] = label
+    if args.json:
+        print(json.dumps(c, ensure_ascii=False))
+    else:
+        print(coverage_line(c))
+    return 0
+
+
+def _ref_for(r, file_cache):
+    """file:line for rows with a file origin, else source/session#id."""
+    try:
+        md = json.loads(r["metadata"] or "{}")
+    except (json.JSONDecodeError, TypeError):
+        md = {}
+    mir = md.get("mirror") or {}
+    path = mir.get("path") or ""
+    if path:
+        line = None
+        if not path.startswith("doc:"):
+            if path not in file_cache:
+                try:
+                    with open(os.path.realpath(path), "rb") as fh:
+                        file_cache[path] = unit_lines(fh.read(), mir.get("unit") or "line")
+                except OSError:
+                    file_cache[path] = {}
+            line = file_cache[path].get(mir.get("hash"))
+        line = line or mir.get("line")
+        shown = path
+        if not path.startswith("doc:"):
+            rel = os.path.relpath(path)
+            shown = rel if not rel.startswith("..") else path
+        return f"{shown}:{line}" if line else shown
+    src = str(md.get("source") or (_SPEAKER_OF.get(md.get("provenance", ""), "agent")))
+    sess = _col(r, "session_key") or (_col(r, "learned_at") or "")[:10]
+    return f"{src}/{sess}#{short(r['id'])}" if sess else f"{src}#{short(r['id'])}"
+
+
+def brief(db_path, query, chars=BRIEF_CHARS, limit=BRIEF_LIMIT):
+    """Read-only ranked recall. Returns (lines, hint): lines are
+    "<ref> <text>" within `chars` in total; hint is a one-line coverage
+    hint when nothing qualified (lines == [])."""
+    db = connect_ro(db_path)
+    try:
+        try:
+            scored = search_rows(db, query, max(1, limit) * 3, readonly=True)
+        except sqlite3.OperationalError:
+            scored = []
+        qt = set(_tokens(query))
+        keep = []
+        for r, score, sm in scored:
+            body = _body(r["content"])
+            lexical = bool(qt & set(_tokens(body))) or query.lower() in body.lower()
+            if not lexical and sm < BRIEF_MIN_COS:
+                continue
+            keep.append(r)
+            if len(keep) >= limit:
+                break
+        lines, used, seen, cache = [], 0, set(), {}
+        for r in keep:
+            ref = _ref_for(r, cache)
+            room = chars - used - (1 if lines else 0) - len(ref) - 1
+            if room < 24:
+                break
+            snip = snippet(r["content"], query, min(room, 240))
+            if snip in seen:
+                continue
+            seen.add(snip)
+            line = f"{ref} {snip}"
+            if len(line) > chars - used - (1 if lines else 0):
+                line = line[:chars - used - (1 if lines else 0) - 1].rstrip() + "…"
+            lines.append(line)
+            used += len(line) + (1 if len(lines) > 1 else 0)
+        hint = ""
+        if not lines:
+            c = coverage_stats(db_units(db), query)
+            q = c["query"]
+            if not q["case_insensitive"]:
+                hint = (f"no hits: {query!r} is absent from the corpus "
+                        f"(0 of {c['rows']} rows); the corpus never had it")
+            else:
+                hint = (f"no hits: {query!r} is in the corpus ({q['case_insensitive']} "
+                        f"mentions in {q['rows']} rows) but did not rank; "
+                        "try `search` or other words")
+        return lines, hint
+    finally:
+        db.close()
+
+
+def cmd_brief(args):
+    if not os.path.exists(args.db):
+        print(f"no database at {args.db}", file=sys.stderr)
+        return 2
+    if args.chars < 40:
+        print("ERROR: --chars must be at least 40", file=sys.stderr)
+        return 2
+    lines, hint = brief(args.db, args.query, args.chars, args.limit)
+    if lines:
+        print("\n".join(lines))
+        return 0
+    print(hint)
+    return 1
+
+
+def _doc_known(db_path, name):
+    if not os.path.exists(db_path):
+        return False
+    try:
+        db = connect_ro(db_path)
+        try:
+            return bool(db.execute(
+                "SELECT 1 FROM memory_item WHERE project=? AND "
+                "json_extract(metadata, '$.doc.name') = ? LIMIT 1", (DOC_PROJECT, name)).fetchone())
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return False
 
 
 def cmd_install(args):
@@ -5283,10 +5717,25 @@ def main():
     p.add_argument("--fetch-model", action="store_true", help="download/load the model now")
     p.set_defaults(fn=cmd_doctor)
 
+    p = sub.add_parser("coverage", help="6.2: what a corpus cannot answer (read-only)")
+    p.add_argument("paths", nargs="*", help="source files or dirs; none = the DB's live rows")
+    p.add_argument("--query", default="", help="does this term appear in the corpus at all")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_coverage)
+
+    p = sub.add_parser("brief", help="6.2: read-only ranked source lines with refs, "
+                                     "one shell call, no attach/install needed")
+    p.add_argument("--query", required=True)
+    p.add_argument("--chars", type=int, default=BRIEF_CHARS, help="max output chars (400)")
+    p.add_argument("--limit", type=int, default=BRIEF_LIMIT, help="max lines (8)")
+    p.set_defaults(fn=cmd_brief)
+
     p = sub.add_parser("version")
     p.set_defaults(fn=lambda a: print(VERSION) or 0)
 
     args = ap.parse_args()
+    if args.cmd in STRICT_READ_CMDS:
+        return args.fn(args)  # 6.2: no migrate, no id expansion, no lock, no writes
     if args.cmd not in ("init", "reindex", "doctor", "version", "upgrade",
                         "pre-turn", "post-turn", "install", "capture-doc",
                         "doc-restore") and not os.path.exists(args.db):
@@ -5304,6 +5753,7 @@ def main():
         return args.fn(args)
 
 
+STRICT_READ_CMDS = ("brief", "coverage")
 READ_ONLY_CMDS = ("get", "health", "bench", "doctor", "version", "correlate",
                   "doc-restore", "doc-list")
 SHORT_ID = int(os.environ.get("MEMORYKIT_SHORT_ID", "10"))

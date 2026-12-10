@@ -646,8 +646,9 @@ def t_meta():
     rc, out, _ = run(os.path.join(tempfile.mkdtemp(), "v.db"), "version")
     log = open(os.path.join(HERE, "CHANGELOG.md"), encoding="utf-8").read()
     sec = log.split("## 6.1.0", 1)[1].split("\n## ", 1)[0]
-    check("version is 6.1.0 and CHANGELOG 6.1.0 credits Miso's week report for both fixes",
-          out.strip() == "6.1.0" and sec.count("Miso's week report") >= 2
+    ver = tuple(int(x) for x in out.strip().split(".")[:3]) if out.strip() else ()
+    check("version is 6.1.0 or later and CHANGELOG 6.1.0 credits Miso's week report for both fixes",
+          ver >= (6, 1, 0) and sec.count("Miso's week report") >= 2
           and "capture-doc" in sec and "upkeep_inline" in sec, out.strip())
     for doc in ("README.md", "INTEGRATE.md"):
         t = open(os.path.join(HERE, doc), encoding="utf-8").read()

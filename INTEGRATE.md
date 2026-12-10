@@ -1,4 +1,4 @@
-# memorykit 6.0: integration brief (read this first)
+# memorykit 6.2: integration brief (read this first)
 
 This file is for whoever (human or AI) is wiring memorykit into an agent,
 CLI, chatbot, or VM. README.md is the command reference; DESIGN.md explains
@@ -60,6 +60,53 @@ outside the commands are lost on rebuild.
 Maintenance runs a bounded slice inside every post-turn (MEMORYKIT_AUTO=1,
 the default). Manual audits, dry-run by default: `gc`, `dedup`,
 `quarantine --scan`, `correlate --markdown MEMORY.md`, `health`.
+
+## The universal hook (6.2): `brief`, one shell call, nothing mounted
+
+If your host can run one shell command and read its stdout, that is enough.
+No attach, no install, no injected or mounted file:
+
+    memorykit --db PATH brief --query "<the user's message>" [--chars 400] [--limit 8]
+
+- Strictly read-only: no repair, no capture, no upkeep, no writes, no lock
+  beyond a read (the DB is opened `mode=ro`). Safe to call any number of times,
+  from any process, on a store another process is writing.
+- Prints at most `--chars` (default 400) of source lines, ranked by the same
+  hybrid search as `pre-turn`, one per line, each prefixed by a ref:
+  `path/to/MEMORY.md:42 <line>` for lines mirrored from a file (`watch-file`,
+  `install --primary`), `doc:<name>:<line>` for `capture-doc` lines, and
+  `<source>/<session>#<id>` for turns with no file origin (`get --id <id>`
+  reads the whole entry).
+- Exit 0 with hits. Exit 1 with no hits and ONE line that tells the two
+  failures apart: the term is absent from the corpus (the corpus never had it)
+  vs present but not ranked (try other words or `search`). Exit 2: no database.
+- A vector-only match (no query word in the row) needs cosine >= 0.75
+  (`MEMORYKIT_BRIEF_COS`), so an unknown name returns exit 1 instead of the
+  nearest unrelated row.
+
+This makes `brief` the zero-mount hook: the one thing every host can do.
+`attach` / `install --primary` (below) are optional, for hosts that inject a
+fixed list of files and want recall written into one of them. Capture still
+needs a writer (`post-turn`, `watch-file`, `capture-doc`); `brief` only reads.
+
+### Check the corpus first: `coverage`
+
+    memorykit --db PATH coverage [FILE|DIR ...] [--query TERM] [--json]
+
+Read-only. Reports what a corpus CANNOT answer, not just what matched: file
+count, bytes, rows, distinct proper nouns (capitalized tokens that are not a
+sentence start or a function word), quoted lines (quotes, `Name:` lines,
+"X said"; in a DB, verbatim user turns too), date mentions, speakers and
+sources, then a `thin:` verdict naming the gaps, e.g.
+
+    18 files, 120 KB, 412 rows, 1 proper noun, 0 quoted lines, 9 dates, 0 speakers, 18 sources; thin: 0 quoted lines: verbatim recall impossible; ...
+
+With no paths it reads the DB's live rows. `--query Sienna` adds one line with
+the exact and case-insensitive counts, so "the index can't find Sienna" and
+"the corpus never had Sienna" are told apart in one call. The same report
+prints once on stderr (never stdout) before the first index of a corpus:
+`watch-file` of a new file, the first `capture-doc` of a name, `reindex`,
+`backfill`. `MEMORYKIT_COVERAGE=0` turns that off.
 
 ## Primary mode (6.0): make recall reach the model
 
@@ -143,7 +190,9 @@ to use the markdown log alone). Python: `memorykit.capture_doc(db, name, text, s
 installed) then keyword mode; `python3 test_v5.py` runs the per-turn,
 crash and upgrade checks; `python3 test_v6.py` runs the primary-mode checks
 (attach, pins, watch-file, 5.0.8 upgrade, concurrency, a 77 KB end-to-end);
-`python3 test_v61_miso.py` runs the 6.1 capture-doc and inline-upkeep checks.
+`python3 test_v61_miso.py` runs the 6.1 capture-doc and inline-upkeep checks;
+`python3 test_v62.py` runs the 6.2 `brief` and `coverage` checks (and a 6.1.0
+upgrade). Set `MEMORYKIT_TEST_VECTOR=1` for vector mode.
 
 ## Files
 memorykit.py (engine) · schema.sql · config.example.json · install.sh ·

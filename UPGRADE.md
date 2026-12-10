@@ -1,3 +1,18 @@
+# Updating memorykit in place (6.1.0 -> 6.2.0)
+
+No schema change and no migration: replace the engine file
+(`<prefix>/lib/memorykit.py` for an install.sh install) and you are done.
+`memorykit --db <db> upgrade` is safe to run and changes nothing on a 6.1 store.
+
+- New, optional: `brief --query X` (read-only recall, no attach needed) and
+  `coverage`. Nothing a host already calls changes its stdout.
+- Rows mirrored from now on store their line number; rows mirrored by 6.1 get
+  theirs from the live file when `brief` shows them.
+- `watch-file` of a new file, a name's first `capture-doc`, `reindex` and
+  `backfill` print one `memorykit coverage:` line on stderr. If a wrapper treats
+  any stderr as an error, set `MEMORYKIT_COVERAGE=0`.
+- Rollback: put the 6.1.0 `memorykit.py` back. The store is unchanged.
+
 # Updating memorykit in place (6.0.0 -> 6.1.0)
 
 No schema change and no migration: replace the engine file

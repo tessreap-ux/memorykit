@@ -26,6 +26,24 @@ Vectors are optional; without them it runs on BM25 keyword search.
                  memory.db (SQLite, WAL)   memory-log/*.md (source of truth)
 ```
 
+## Zero-mount recall (6.2)
+
+The one hook every host can make, with nothing attached, installed or mounted:
+
+```sh
+memorykit --db memory.db brief --query "where did Sienna move?"
+# MEMORY.md:14 Sienna moved to Lisbon on 2026-03-14 and works at Moreno Labs.
+# dana/2026-12-10#9d3e6a37de Sienna's new number is in the shared contacts
+```
+
+Strictly read-only, at most `--chars` (400) of ranked source lines with
+`file:line` refs (`source/session#id` when a row has no file). Exit 1 with one
+line saying whether the term is absent from the corpus or present but unranked.
+`memorykit coverage [PATHS] [--query X] [--json]` says what a corpus cannot
+answer (no quotes, no names, no dates) before you blame the index. See
+INTEGRATE.md. `attach` / `install --primary` below are optional, for hosts
+that inject files.
+
 ## Primary mode (6.0)
 
 5.x printed recall on stdout and trusted the host to put it in front of the
@@ -189,6 +207,8 @@ running it twice is harmless. Then delete any cron or end-of-day call to
 
 | Command | What it does |
 |---|---|
+| `brief` | 6.2: strictly read-only recall in one call, no attach/install: ≤ `--chars` (400) of ranked source lines with `file:line` (or `source/session#id`) refs; exit 1 + a one-line absent-vs-unranked hint. The universal zero-mount hook. |
+| `coverage` | 6.2: read-only report of what a corpus (files, dirs, or the DB) cannot answer: files, bytes, rows, proper nouns, quoted lines, dates, speakers, `thin:` gaps; `--query X` says if X is in the corpus at all; `--json`. Also printed once on stderr before a corpus's first index. |
 | `pre-turn` | Start-of-turn tail check, mirror watched files, recall within `--budget` tokens, rewrite attached blocks; `--prefer-source NAME` reserves two slots for that speaker; `--pins` prints pins first; `--no-tail` skips the tail check; `--no-attach` skips mirroring and block writes. |
 | `install --primary` | 6.0: upgrade/create, `watch-file` + `attach` in one step, print the host's per-turn calls. |
 | `attach`, `detach` | 6.0: keep (or remove) the managed block in a file the host injects. |
