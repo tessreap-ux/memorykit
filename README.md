@@ -259,6 +259,10 @@ concurrent replay by three processes, Python API) plus the 89 carried-over
 See `DESIGN.md` for the failure modes this guards against and why each rule
 exists, and `CHANGELOG.md` for what changed.
 
+## Contact
+
+Developer: carson.wendler1990@gmail.com
+
 ## License
 
 MIT
