@@ -5,6 +5,9 @@ needed by core; install.sh does not copy them. Use what fits your host.
 
 | Adapter | What it does |
 |---|---|
+| `claude-code/` | 6.5: `settings.json` for Claude Code: UserPromptSubmit -> `hook pre --format claude`, Stop -> `hook post`. |
+| `generic/mk-wrap.sh` | 6.5: wraps any CLI agent's turn: `hook pre`, the agent (message + recall at the tail on stdin), `hook post`. |
+| `python/mk_hook.py` | 6.5: `MemoryHooks(db).pre(message)` / `.post(output)` in-process for a custom loop. |
 | `generic/hooks.sh` | Two shell functions (`memorykit_pre`, `memorykit_post`) for any agent loop. |
 | `chatlog/chatlog_turn.py` | Feeds a chat log into `post-turn --jsonl`. |
 | `ilands-runner/` | Notes and a patch check for one runner's integration. |

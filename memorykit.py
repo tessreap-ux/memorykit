@@ -82,7 +82,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "6.2.2"
+VERSION = "6.5.0"
 SCHEMA_VERSION = 6
 
 # Provenance -> (entry type, default confidence). Agent-originated content
@@ -734,6 +734,8 @@ def cmd_capture(args):
             "novelty": novelty, "source": src,
             "quote": metadata.get("quote", {}), "pinned": bool(pinned)},
             f"[{provenance}] {text}")
+        # 6.5: connect the new node (same call, after its log line exists).
+        graph_link(args.db, [new_id])
     # Terse receipt: the id and the one number that decides its fate.
     as_json = getattr(args, "json", False)
     if not as_json:
@@ -1000,10 +1002,11 @@ def search_lines(db, query, limit, chars=SNIPPET_CHARS, budget=0, source="",
     """Ranked hits as terse lines within an approximate token budget
     (4 chars a token). Bumps access stats for what it shows."""
     hits = search_rows(db, query, limit + len(skip_ids), source)
+    hits = expand_hits(db, hits, limit + len(skip_ids), source=source)  # 6.5
     qv = embed_texts([query[:4000]]) if hits else None
     qv = qv[0] if qv else None
     used, lines, ids, seen = 0, [], [], set()
-    for r, score, sim in hits:
+    for r, score, sim, via in hits:
         if r["id"] in skip_ids or len(lines) >= limit:
             continue
         snip = snippet(r["content"], query, chars, qv)
@@ -1012,10 +1015,12 @@ def search_lines(db, query, limit, chars=SNIPPET_CHARS, budget=0, source="",
         seen.add(snip)
         if verbose:
             line = (f"- id={r['id']} type={r['type']} sal={r['salience']} "
-                    f"conf={r['confidence']} score={score:.3f}\n  {snip}")
+                    f"conf={r['confidence']} score={score:.3f}"
+                    + (f" via={via}" if via else "") + f"\n  {snip}")
         else:
             src = _source_of(r)
-            line = f"{short(r['id'])} {r['type']}{'@' + src if src else ''} {snip}"
+            hop = f" (via {via[:6]})" if via else ""
+            line = f"{short(r['id'])} {r['type']}{'@' + src if src else ''}{hop} {snip}"
         cost = len(line) // 4 + 1
         if budget and lines and used + cost > budget:
             break
@@ -1024,7 +1029,8 @@ def search_lines(db, query, limit, chars=SNIPPET_CHARS, budget=0, source="",
         used += cost
         db.execute("UPDATE memory_item SET last_accessed_at=? WHERE id=?",
                    (now_iso(), r["id"]))
-        if r["project"] != SEMANTIC_PROJECT:
+        if r["project"] != SEMANTIC_PROJECT and not via:
+            # a neighbour shown by the hop is context, not a direct hit
             md = json.loads(r["metadata"] or "{}")
             md["hits"] = md.get("hits", 0) + 1
             db.execute("UPDATE memory_item SET metadata=? WHERE id=?",
@@ -1822,6 +1828,7 @@ def replay_journal(db_path):
 def _replay_locked(db_path):
     pending, _ = _journal_read(db_path)
     n = 0
+    stored = []
     for rec in pending:
         jid = rec["jid"]
         db = connect(db_path)
@@ -1836,9 +1843,12 @@ def _replay_locked(db_path):
                 _journal_append(db_path, [{"done": jid, "rc": rc}])
                 continue  # refused (e.g. provenance firewall): never retried
         _crash("before_log")
-        _log_from_row(db_path, jid)  # no-op when nothing was stored
+        if _log_from_row(db_path, jid):  # no-op when nothing was stored
+            stored.append(jid)
         _journal_append(db_path, [{"done": jid}])
         n += 1
+    if stored:
+        graph_link(db_path, stored)  # 6.5: idempotent, never raises
     _journal_compact(db_path)
     return n
 
@@ -2121,7 +2131,8 @@ def _distill_step(db_path, limit=None, collect=None):
 # ------------------------------------------------- v5: the two-hook contract
 
 def pre_turn(db_path, query, budget=250, prefer_source="", limit=6,
-             chars=220, repair=False, tail=True, pins=False, attach=True):
+             chars=220, repair=False, tail=True, pins=False, attach=True,
+             stable_attach=False):
     """Start of turn. Repairs any interrupted write, checks the previous
     turn's tail (5.0.6; tail=False for extra recall calls inside one turn),
     then returns the hits
@@ -2150,7 +2161,8 @@ def pre_turn(db_path, query, budget=250, prefer_source="", limit=6,
             db.close()
             for p, cfg in att.items():
                 try:
-                    _render_one(db_path, p, cfg, query or "")
+                    _render_one(db_path, p, cfg, query or "",
+                                stable=True if stable_attach else None)
                 except Exception as e:  # never cost the turn its recall
                     print(f"memorykit: attach {p} skipped: {e}", file=sys.stderr)
     if pins:
@@ -2782,6 +2794,7 @@ def cmd_health(args):
                          **(state_get(db, "v6_last:" + p, {}) or {})}
                      for p in (state_get(db, "v6_attach", {}) or {})},
         "watched": sorted((state_get(db, "v6_watch", {}) or {}).keys()),
+        "graph": graph_counts(db),
     }
     db.close()
     problems = []
@@ -2823,7 +2836,7 @@ def cmd_health(args):
     if not getattr(args, "pretty", False):
         report["tail_unacked"] = tu[-10:]
         report = {k: v for k, v in report.items() if v not in (0, {}, [], None)
-                  or k in ("problems", "lock")}
+                  or k in ("problems", "lock", "graph")}
     print(json.dumps(report, ensure_ascii=False,
                      indent=2 if getattr(args, "pretty", False) else None))
     return 1 if problems else 0
@@ -2951,6 +2964,7 @@ def _sleep(args):
         col = {}
     for k in ("distilled", "reused", "wiped"):
         col.setdefault(k, [])
+    n_before = len(col["distilled"])
     for t in turns:
         if limit and distilled + reused >= limit:
             break  # bounded: the rest waits for the next turn's upkeep
@@ -3037,6 +3051,8 @@ def _sleep(args):
             print(f"ERROR on {t['id']}: {e} (turn left live; rerun is safe)",
                   file=sys.stderr)
     db.close()
+    if args.apply and col["distilled"][n_before:]:
+        graph_link(args.db, list(col["distilled"][n_before:]))  # 6.5
     verb = "distilled" if args.apply else "would distill"
     print(f"sleep: {verb} {distilled}, reused {reused}, wiped {wiped}, "
           f"left for gc {skipped}, errors {errors}")
@@ -3147,11 +3163,17 @@ def cmd_reindex(args):
                 db.close()
             elif op == "supersede":
                 db = connect(args.db)
-                db.execute("UPDATE memory_item SET superseded_by=? WHERE id=?",
-                           (rec["new"], rec["old"]))
-                tombstone(db, rec["old"], f"superseded by {rec['new']}",
-                          at=rec.get("at"))
+                apply_supersede_record(db, rec)
                 db.commit()
+                db.close()
+            elif op == "unsupersede":
+                db = connect(args.db)
+                try:
+                    unsupersede(db, rec["id"], rec.get("at"))
+                    db.commit()
+                except ValueError as e:
+                    print(f"replay: skipped unsupersede {rec.get('id')} at {f}:{n + 1}: {e}",
+                          file=sys.stderr)
                 db.close()
             elif op == "quarantine":
                 db = connect(args.db)
@@ -3259,6 +3281,17 @@ def cmd_reindex(args):
         _REPLAYING = False
     print(f"reindexed {len(records)} record(s) from {len(files)} file(s): "
           + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    # 6.5: edges are derived, so a rebuild re-links (supersessions came back
+    # from their own log records above), then closes any log/DB drift.
+    if LINK:
+        lr = link_backfill(args.db, dry=False, supersede=False, quiet=True)
+        print(f"relinked: {lr['edges_added']} similar edge(s)")
+    rout = io.StringIO()
+    with contextlib.redirect_stdout(rout):
+        cmd_repair(argparse.Namespace(db=args.db, md_dir=args.md_dir, apply=True,
+                                      drift=True, dedupe_log=False))
+    last = [ln for ln in rout.getvalue().splitlines() if ln.strip()]
+    print("repair: " + (last[-1] if last else "nothing to repair"))
     if dup:
         print(f"skipped {len(dup)} duplicate record(s) for rows already built "
               "(e.g. distilled rows re-logged by 5.0.2 repair); "
@@ -3519,8 +3552,7 @@ def cmd_repair(args):
                 db = connect(args.db)
                 try:
                     if op == "supersede" and (rec["old"] in new_ids or rec["new"] in new_ids):
-                        db.execute("UPDATE memory_item SET superseded_by=? WHERE id=?", (rec["new"], rec["old"]))
-                        tombstone(db, rec["old"], f"superseded by {rec['new']}", at=rec.get("at"))
+                        apply_supersede_record(db, rec)
                     elif op == "quarantine" and rec["id"] in new_ids:
                         tombstone(db, rec["id"], rec.get("reason", "quarantine"), at=rec.get("at"))
                     elif op == "relate" and (rec["a"] in new_ids or rec["b"] in new_ids):
@@ -3644,7 +3676,9 @@ def merge(db, keep, drops, at):
         merged.append({"id": d, "source": dmd.get("source", ""),
                        "provenance": dmd.get("provenance", "")})
         for e in db.execute(f"SELECT * FROM memory_edge WHERE (subject_id=? OR object_id=?)"
-                            f" AND predicate NOT IN ({q})", (d, d, *SYSTEM_PREDICATES)).fetchall():
+                            f" AND predicate NOT IN ({q}) AND NOT (predicate=? AND "
+                            f"COALESCE(source_id, '')=?)",
+                            (d, d, *SYSTEM_PREDICATES, LINK_PREDICATE, LINK_SOURCE)).fetchall():
             a = keep if e["subject_id"] == d else e["subject_id"]
             b = keep if e["object_id"] == d else e["object_id"]
             db.execute("DELETE FROM memory_edge WHERE id=?", (e["id"],))
@@ -3684,10 +3718,14 @@ def neighborhood(db, root, degrees):
     for hop in range(1, degrees + 1):
         nxt = []
         for n in frontier:
+            # 6.5: auto `similar` links are recall hints, not provenance; a
+            # quarantine by degrees never spreads along them.
             pairs = [(e["object_id"], e["predicate"]) for e in db.execute(
-                "SELECT object_id, predicate FROM memory_edge WHERE subject_id=? AND weight>0", (n,))]
+                "SELECT object_id, predicate FROM memory_edge WHERE subject_id=? AND weight>0"
+                " AND NOT (predicate=? AND source_id=?)", (n, LINK_PREDICATE, LINK_SOURCE))]
             pairs += [(e["subject_id"], e["predicate"]) for e in db.execute(
-                "SELECT subject_id, predicate FROM memory_edge WHERE object_id=? AND weight>0", (n,))]
+                "SELECT subject_id, predicate FROM memory_edge WHERE object_id=? AND weight>0"
+                " AND NOT (predicate=? AND source_id=?)", (n, LINK_PREDICATE, LINK_SOURCE))]
             r = db.execute("SELECT metadata FROM memory_item WHERE id=?", (n,)).fetchone()
             md = json.loads(r["metadata"] or "{}") if r else {}
             pairs += [(c, "conflict") for c in md.get("possible_conflict_with", []) or []
@@ -3848,8 +3886,17 @@ def cmd_doctor(args):
                 else "FAIL", "db_dir", d))
     if os.path.exists(args.db):
         try:
-            n = connect(args.db).execute("SELECT count(*) FROM memory_item").fetchone()[0]
+            c = connect(args.db)
+            n = c.execute("SELECT count(*) FROM memory_item").fetchone()[0]
             res.append(("ok", "db", f"{args.db} ({n} rows)"))
+            g = graph_counts(c)
+            c.close()
+            res.append(("ok" if g["edges"] or not g["live"] else "WARN", "graph",
+                        f"{g['edges']} edges ({g['auto_links']} auto similar, "
+                        f"{g['linked_live']}/{g['live']} live nodes linked), "
+                        f"{g['superseded']} superseded ({g['auto_superseded']} auto)"
+                        + ("" if g["edges"] or not g["live"] else
+                           "; run `link --backfill` to connect this store")))
         except sqlite3.DatabaseError as e:
             res.append(("FAIL", "db", f"{args.db}: {e}"))
     res.append(("ok", "version", VERSION))
@@ -4101,6 +4148,8 @@ def _mirror_apply(db_path, path, units, cfg, echo_key=None, default_source="",
         db.close()
     for rec, disp in recs:
         log_md(db_path, rec, disp)
+    if recs:
+        graph_link(db_path, [r["id"] for r, _ in recs])  # 6.5
     if gone or back:
         log_md(db_path, {"op": "mirror_state", "at": at, "path": path,
                          "absent": [have[h][0] for h in gone],
@@ -4118,9 +4167,19 @@ def _attached_paths(db):
     return list((state_get(db, "v6_attach", {}) or {}).keys())
 
 
-def render_block(db, path, cfg, query):
+def render_block(db, path, cfg, query, stable=None):
     """The block text for one attached file, and counts. Pure read: rendering
-    is not use, so it bumps no access stats (no echo reinforcement)."""
+    is not use, so it bumps no access stats (no echo reinforcement).
+
+    6.5 stable mode (cfg["stable"], or stable=True from `hook pre`): the block
+    holds only pins and core entries (salience >= ATTACH_CORE_SALIENCE) in a
+    fixed order, with no per-turn recall and no timestamps, so its bytes only
+    change when that content changes. A host's prompt-prefix cache survives;
+    per-turn recall goes to the tail of the prompt instead (see `hook pre`)."""
+    if stable is None:
+        stable = bool(cfg.get("stable"))
+    if stable:
+        query = ""
     budget = int(cfg.get("budget") or ATTACH_BUDGET)
     pins = db.execute(
         "SELECT * FROM memory_item WHERE pinned=1 AND status != 'rejected' AND "
@@ -4140,8 +4199,13 @@ def render_block(db, path, cfg, query):
         skip |= {r[0] for r in db.execute(
             f"SELECT item_id FROM memory_mirror WHERE present=1 AND path IN ({q})", att)}
     query = (query or "").strip()
-    if query:
-        cands = [r for r, _, _ in search_rows(db, query, 60)]
+    if stable:
+        cands = db.execute(
+            "SELECT * FROM memory_item WHERE status != 'rejected' AND superseded_by IS NULL "
+            "AND pinned=0 AND project != 'doc' AND salience >= ? ORDER BY learned_at, id "
+            "LIMIT 200", (ATTACH_CORE_SALIENCE,)).fetchall()
+    elif query:
+        cands = [x[0] for x in expand_hits(db, search_rows(db, query, 60), 60)]
     else:
         live = ("FROM memory_item WHERE status != 'rejected' AND superseded_by IS NULL "
                 "AND pinned=0")
@@ -4178,12 +4242,17 @@ def render_block(db, path, cfg, query):
         rec_lines.append(line)
         used += len(line) + 1
         seen.add(t)
-    head = "### Recall for this turn" if query else "### Core memory (no query this turn)"
-    parts = [BLOCK_BEGIN,
-             "<!-- memorykit rewrites this block every turn; edits inside it are "
-             "discarded. Pin a line with `memorykit pin`. -->",
+    if stable:
+        head = "### Core memory"
+        note = ("<!-- memorykit rewrites this block only when pins or core memory change; "
+                "edits inside it are discarded. Pin a line with `memorykit pin`. -->")
+    else:
+        head = "### Recall for this turn" if query else "### Core memory (no query this turn)"
+        note = ("<!-- memorykit rewrites this block every turn; edits inside it are "
+                "discarded. Pin a line with `memorykit pin`. -->")
+    parts = [BLOCK_BEGIN, note,
              "## Memory (memorykit)", "### Pinned"] + (pin_lines or ["- (none)"]) + \
-        [head] + (rec_lines or ["- (nothing relevant)"]) + [BLOCK_END]
+        [head] + (rec_lines or ["- (none)" if stable else "- (nothing relevant)"]) + [BLOCK_END]
     pin_chars = sum(len(x) + 1 for x in pin_lines)
     if pin_chars > PIN_WARN_CHARS:
         print(f"memorykit: {len(pin_lines)} pins take {pin_chars} chars in "
@@ -4314,10 +4383,10 @@ def remove_block(path):
         return "raced"
 
 
-def _render_one(db_path, path, cfg, query):
+def _render_one(db_path, path, cfg, query, stable=None):
     db = connect(db_path)
     try:
-        text, counts = render_block(db, path, cfg, query)
+        text, counts = render_block(db, path, cfg, query, stable=stable)
         last = state_get(db, "v6_block:" + path, "")
     finally:
         db.close()
@@ -4338,7 +4407,13 @@ def _render_one(db_path, path, cfg, query):
             state_set(db, "v6_block:" + path, text)
             if warned:
                 state_set(db, "v6_warn:" + path, None)
-            state_set(db, "v6_last:" + path, {"at": now_iso(), "status": status, **counts})
+            prev = state_get(db, "v6_last:" + path, {}) or {}
+            if status != "unchanged" or not prev.get("changed_at"):
+                prev["changed_at"] = now_iso()
+            state_set(db, "v6_last:" + path, {"at": now_iso(), "status": status,
+                                              "changed_at": prev["changed_at"],
+                                              **({"stable": True} if stable or cfg.get("stable")
+                                                 else {}), **counts})
             db.commit()
     finally:
         db.close()
@@ -4452,7 +4527,9 @@ def cmd_attach(args):
         return 2
     for f in files:
         _set_reg(args.db, "v6_attach", f, {"position": args.position,
-                                            "budget": args.budget_chars}, "attach")
+                                            "budget": args.budget_chars,
+                                            **({"stable": True} if getattr(args, "stable", False)
+                                               else {})}, "attach")
         if wcfg:
             _set_reg(args.db, "v6_watch", f, wcfg, "watch")
     res = v6_turn(args.db, "")
@@ -5370,6 +5447,11 @@ def _brief_db(db_path, query, chars, limit):
             keep.append((r, score))
             if len(keep) >= limit:
                 break
+        try:  # 6.5: one hop from the hits that qualified, same line cap
+            keep = [(r, s) for r, s, _, _ in expand_hits(
+                db, [(r, s, 1.0) for r, s in keep], limit)][:max(1, limit)]
+        except sqlite3.OperationalError:
+            pass
         cache = {}
         fit = _fit_brief((((lambda r=r: _ref_for(r, cache)), r["content"], (r, sc))
                           for r, sc in keep), query, chars)
@@ -5559,6 +5641,690 @@ primary mode is set up for {db}. Every turn the host must make two calls:
     return 0
 
 
+# ------------------------------------------------- 6.5: the graph builds itself
+#
+# Before 6.5 the store had an edge table and commands that wrote to it
+# (`relate`, `correlate`), but nothing ran them, so a store fed only by
+# capture, post-turn and watch-file had no edges at all. From 6.5, every
+# call that stores a node also connects it, in the same process and the same
+# turn (no daemon, no schedule):
+#
+#   link        the new node gets an undirected `similar` edge (source_id
+#               'auto', weight = the similarity) to each of its top-k
+#               neighbours above a cutoff: cosine with vectors, token Jaccard
+#               without them. Edges are derived data, like the vector cache:
+#               not logged, rebuilt by `reindex`, recomputed by `link`.
+#   supersede   conservative: only when the new node is a near-restatement
+#               of an older one in the same lane (same project, type,
+#               provenance and source; very high cosine AND text similarity;
+#               not a changed number or negation; not identifier-only
+#               differences; never pinned, protected, mirrored or doc rows).
+#               The old row is kept: superseded_by plus the reversible
+#               quarantine status, with no cascade, and `get` still reads it. Logged as a `supersede` record with auto=true and its
+#               scores, so it is auditable, survives reindex, and is undone
+#               with `unsupersede` (the pair is then never auto-retired again).
+#   recall      search, pre-turn, brief and the attach block take one hop:
+#               a neighbour of a hit scores hit x edge weight x EXPAND_DAMP
+#               and competes for the same slots and the same token budget.
+#               Hop lines say "(via <id>)".
+#
+# Quarantine by degrees does not walk auto `similar` edges: they are recall
+# hints, not provenance.
+
+LINK = os.environ.get("MEMORYKIT_LINK", "1") != "0"
+LINK_K = int(os.environ.get("MEMORYKIT_LINK_K", "3"))
+LINK_COS = float(os.environ.get("MEMORYKIT_LINK_COS", "0.80"))
+LINK_LEX = float(os.environ.get("MEMORYKIT_LINK_LEX", "0.30"))
+LINK_LEX_SHARED = int(os.environ.get("MEMORYKIT_LINK_LEX_SHARED", "3"))
+AUTO_SUPERSEDE = os.environ.get("MEMORYKIT_AUTO_SUPERSEDE", "1") != "0"
+SUPERSEDE_COS = float(os.environ.get("MEMORYKIT_SUPERSEDE_COS", "0.97"))
+SUPERSEDE_TXT = float(os.environ.get("MEMORYKIT_SUPERSEDE_TXT", "0.92"))
+SUPERSEDE_TXT_KEYWORD = float(os.environ.get("MEMORYKIT_SUPERSEDE_TXT_KEYWORD", "0.97"))
+EXPAND = os.environ.get("MEMORYKIT_EXPAND", "1") != "0"
+EXPAND_DAMP = float(os.environ.get("MEMORYKIT_EXPAND_DAMP", "0.6"))
+ATTACH_CORE_SALIENCE = int(os.environ.get("MEMORYKIT_ATTACH_CORE_SALIENCE", "9"))
+LINK_PREDICATE = "similar"
+LINK_SOURCE = "auto"
+_NO_SUPERSEDE_LANES = (MIRROR_PROJECT, DOC_PROJECT)
+
+
+def _md_of(row):
+    try:
+        md = json.loads(row["metadata"] or "{}")
+        return md if isinstance(md, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+class _LinkPool:
+    """The live nodes a new node can link to, with their vectors (one matrix,
+    from the vec_cache when present) and token sets (from the lex_cache)."""
+
+    def __init__(self, db, readonly=False):
+        self.rows = list(live_rows(db))
+        self.idx = {r["id"]: i for i, r in enumerate(self.rows)}
+        self.toks = [set(t) for t in _doc_tokens(db, self.rows, readonly)]
+        self._post = None
+        self.np = None
+        self.mat = self.has = None
+        self.vecs = None
+        try:
+            import numpy as np
+            self.np = np
+        except ImportError:
+            pass
+        self._vectors(db, readonly)
+
+    def _vectors(self, db, readonly):
+        np = self.np
+        if np is None:
+            self.vecs = [load_vec(r) for r in self.rows]
+            return
+        have = _cache_read(db, "SELECT id, v FROM vec_cache", readonly)
+        dim = None
+        for r in self.rows:
+            b = have.get(r["id"])
+            if b:
+                dim = len(b) // 4
+                break
+            v = load_vec(r)
+            if v:
+                dim = len(v)
+                break
+        if not dim:
+            return
+        mat = np.zeros((len(self.rows), dim), dtype=np.float32)
+        has = np.zeros(len(self.rows), dtype=bool)
+        new = []
+        for i, r in enumerate(self.rows):
+            b = have.get(r["id"])
+            if b is not None and len(b) == dim * 4:
+                mat[i] = np.frombuffer(b, dtype=np.float32)
+                has[i] = True
+                continue
+            v = load_vec(r)
+            if not v or len(v) != dim:
+                continue
+            a = np.asarray(v, dtype=np.float32)
+            nrm = float(np.linalg.norm(a))
+            if not nrm:
+                continue
+            a /= nrm
+            mat[i] = a
+            has[i] = True
+            new.append((r["id"], a.tobytes()))
+        if new and not readonly:
+            db.executemany("INSERT OR REPLACE INTO vec_cache VALUES (?, ?)", new)
+        self.mat, self.has = mat, has
+
+    def _vec_of(self, i):
+        if self.np is not None:
+            return self.mat[i] if self.has is not None and self.has[i] else None
+        return self.vecs[i]
+
+    def candidates(self, i, want):
+        """(mode, [(j, score)]) best first, j != i. mode is 'cos' when node i
+        has a vector and the pool has vectors, else 'lex' (token Jaccard)."""
+        v = self._vec_of(i)
+        if v is not None:
+            if self.np is not None:
+                sims = self.mat @ v
+                sims[i] = -1.0
+                sims[~self.has] = -1.0
+                n = min(want, len(sims))
+                top = self.np.argpartition(-sims, n - 1)[:n] if n < len(sims) else \
+                    self.np.arange(len(sims))
+                out = sorted(((int(j), float(sims[j])) for j in top if sims[j] > 0),
+                             key=lambda x: -x[1])
+            else:
+                out = sorted(((j, cosine(v, w)) for j, w in enumerate(self.vecs)
+                              if j != i and w), key=lambda x: -x[1])[:want]
+            if out:
+                return "cos", out
+        return "lex", self._lex(i, want)
+
+    def _lex(self, i, want):
+        a = self.toks[i]
+        if len(a) < LINK_LEX_SHARED:
+            return []
+        if self._post is None:
+            self._post = {}
+            for j, t in enumerate(self.toks):
+                for w in t:
+                    self._post.setdefault(w, []).append(j)
+        cap = max(50, len(self.rows) // 5)  # very common words carry no link
+        cnt = {}
+        for w in a:
+            p = self._post.get(w, ())
+            if len(p) > cap:
+                continue
+            for j in p:
+                if j != i:
+                    cnt[j] = cnt.get(j, 0) + 1
+        best = sorted(cnt.items(), key=lambda x: -x[1])[:max(want * 4, 40)]
+        out = []
+        for j, _ in best:
+            sh = len(a & self.toks[j])
+            if sh < LINK_LEX_SHARED:
+                continue
+            out.append((j, sh / float(len(a | self.toks[j]))))
+        out.sort(key=lambda x: -x[1])
+        return out[:want]
+
+
+def restatement(new, old, score, mode):
+    """Text similarity when `new` is a near-restatement of the OLDER `old` in
+    the same lane, else None. Every gate must pass; see the section notes."""
+    if not AUTO_SUPERSEDE:
+        return None
+    if _col(new, "project") != _col(old, "project") or \
+            _col(new, "project") in _NO_SUPERSEDE_LANES:
+        return None
+    if is_pinned(new) or is_pinned(old) or new["type"] != old["type"]:
+        return None
+    mn, mo = _md_of(new), _md_of(old)
+    if mo.get("protected") or mn.get("provenance") != mo.get("provenance"):
+        return None
+    if (mn.get("source") or "").strip().lower() != (mo.get("source") or "").strip().lower():
+        return None
+    if new["id"] in (mo.get("supersede_reverted") or []):
+        return None
+    if (old["learned_at"], old["id"]) >= (new["learned_at"], new["id"]):
+        return None
+    if mode == "cos" and score < SUPERSEDE_COS:
+        return None
+    a, b = _body(new["content"]), _body(old["content"])
+    if identifier_only_diff(a, b) or value_change(a, b):
+        return None
+    # Only wording may differ: no number- or id-bearing token, no negation,
+    # and at most one content word in ten.
+    ta, tb = set(_tokens(a)), set(_tokens(b))
+    diff = ta ^ tb
+    if any(any(ch.isdigit() for ch in t) for t in diff) or diff & _NEGWORDS:
+        return None
+    if len(diff) > max(1, len(ta | tb) // 10):
+        return None
+    txt = difflib.SequenceMatcher(None, _norm_text(a)[:4000], _norm_text(b)[:4000]).ratio()
+    if txt < (SUPERSEDE_TXT if mode == "cos" else SUPERSEDE_TXT_KEYWORD):
+        return None
+    return round(txt, 4)
+
+
+def _retire_restated(db, old, new, info, at):
+    """Retire `old` as restated by `new`: superseded_by plus the reversible
+    quarantine status, with NO cascade (what was derived from the old wording
+    still stands). The row is kept; `unsupersede --id OLD` undoes it."""
+    r = db.execute("SELECT metadata FROM memory_item WHERE id=?", (old,)).fetchone()
+    if not r:
+        return
+    md = _md_of(r)
+    md["auto_superseded"] = dict(info, by=new, at=at)
+    md["tombstoned_at"] = at
+    md["tombstone_reason"] = f"superseded by {new} (auto restatement)"
+    db.execute("UPDATE memory_item SET superseded_by=?, status='rejected', metadata=?, updated=?"
+               " WHERE id=?", (new, json.dumps(md), at, old))
+
+
+def _has_link(db, a, b):
+    return db.execute(
+        "SELECT 1 FROM memory_edge WHERE predicate=? AND ((subject_id=? AND object_id=?)"
+        " OR (subject_id=? AND object_id=?)) LIMIT 1",
+        (LINK_PREDICATE, a, b, b, a)).fetchone() is not None
+
+
+def _link_node(db, pool, i, at, k, cos_min, lex_min, supersede, dry, pairs, gone):
+    """Link pool node i to its best neighbours; maybe retire one restated
+    older node. Returns (edges added, [(old, new, score, txt, mode)])."""
+    row = pool.rows[i]
+    mode, cands = pool.candidates(i, max(k, 1) + 8)
+    floor = cos_min if mode == "cos" else lex_min
+    added, sups, n = 0, [], 0
+    for j, sc in cands:
+        other = pool.rows[j]
+        oid = other["id"]
+        if oid in gone or oid == row["id"]:
+            continue
+        if supersede:
+            txt = restatement(row, other, sc, mode)
+            if txt is not None:
+                sups.append((oid, row["id"], round(sc, 4), txt, mode))
+                gone.add(oid)
+                if not dry:
+                    _retire_restated(db, oid, row["id"], {"score": round(sc, 4), "txt": txt,
+                                                          "mode": mode}, at)
+                continue
+        if n >= k or sc < floor:
+            continue
+        n += 1
+        key = frozenset((row["id"], oid))
+        exists = (key in pairs) if pairs is not None else _has_link(db, row["id"], oid)
+        if exists:
+            continue
+        if pairs is not None:
+            pairs.add(key)
+        added += 1
+        if not dry:
+            db.execute("INSERT INTO memory_edge (id, created, updated, project, subject_id,"
+                       " predicate, object_id, source_id, weight) VALUES (?,?,?,?,?,?,?,?,?)",
+                       (uuid.uuid4().hex[:24], at, at, "graph", row["id"], LINK_PREDICATE,
+                        oid, LINK_SOURCE, round(sc, 4)))
+    return added, sups
+
+
+def _log_auto_supersede(db_path, sups, at):
+    for old, new, sc, txt, mode in sups:
+        log_md(db_path, {"op": "supersede", "old": old, "new": new, "auto": True,
+                         "reason": "restatement", "score": sc, "txt": txt, "mode": mode,
+                         "at": at},
+               f"auto-supersede {short(old)} -> {short(new)} (restatement, {mode} {sc:.3f}, "
+               f"text {txt:.3f}; undo: unsupersede --id {short(old)})")
+
+
+def graph_link(db_path, ids):
+    """Connect freshly stored nodes, inside the call that stored them.
+    Idempotent and never raises (a graph problem must not cost the turn)."""
+    if _REPLAYING or not ids or not (LINK or AUTO_SUPERSEDE):
+        return None
+    try:
+        with writer_lock(db_path):
+            db = connect(db_path)
+            try:
+                pool = _LinkPool(db)
+                at = now_iso()
+                edges, sups, gone = 0, [], set()
+                for eid in ids:
+                    i = pool.idx.get(eid)
+                    if i is None or eid in gone:
+                        continue
+                    e, s = _link_node(db, pool, i, at, LINK_K if LINK else 0, LINK_COS,
+                                      LINK_LEX, AUTO_SUPERSEDE, False, None, gone)
+                    edges += e
+                    sups += s
+                db.commit()
+            finally:
+                db.close()
+            _log_auto_supersede(db_path, sups, at)
+        return {"edges": edges, "superseded": [(o, n) for o, n, _, _, _ in sups]}
+    except Exception as e:
+        print(f"memorykit: graph link skipped: {e}", file=sys.stderr)
+        return None
+
+
+def link_backfill(db_path, dry=True, k=None, cos_min=None, lex_min=None, supersede=True,
+                  quiet=False):
+    """Connect an existing store: every live node, oldest first, through the
+    same rules as a fresh capture. Idempotent: a second run adds nothing."""
+    k = LINK_K if k is None else k
+    cos_min = LINK_COS if cos_min is None else cos_min
+    lex_min = LINK_LEX if lex_min is None else lex_min
+    supersede = supersede and AUTO_SUPERSEDE
+    with writer_lock(db_path):
+        db = connect(db_path)
+        try:
+            pool = _LinkPool(db, readonly=dry)
+            pairs = {frozenset((a, b)) for a, b in db.execute(
+                "SELECT subject_id, object_id FROM memory_edge WHERE predicate=?",
+                (LINK_PREDICATE,))}
+            before = len(pairs)
+            order = sorted(range(len(pool.rows)),
+                           key=lambda i: (pool.rows[i]["learned_at"], pool.rows[i]["id"]))
+            at = now_iso()
+            edges, sups, gone = 0, [], set()
+            modes = {"cos": 0, "lex": 0}
+            for i in order:
+                if pool.rows[i]["id"] in gone:
+                    continue
+                modes["cos" if pool._vec_of(i) is not None else "lex"] += 1
+                e, s = _link_node(db, pool, i, at, k, cos_min, lex_min, supersede, dry,
+                                  pairs, gone)
+                edges += e
+                sups += s
+            if not dry:
+                db.commit()
+        finally:
+            db.close()
+        if not dry:
+            _log_auto_supersede(db_path, sups, at)
+    res = {"nodes": len(pool.rows), "vector_nodes": modes["cos"], "keyword_nodes": modes["lex"],
+           "edges_before": before, "edges_added": edges, "superseded": len(sups),
+           "supersessions": [{"old": o, "new": n, "score": sc, "txt": t, "mode": m}
+                             for o, n, sc, t, m in sups],
+           "dry_run": dry, "k": k, "cos": cos_min, "lex": lex_min}
+    return res
+
+
+def cmd_link(args):
+    dry = not args.apply or args.dry_run
+    res = link_backfill(args.db, dry=dry, k=args.k, cos_min=args.cos, lex_min=args.lex,
+                        supersede=not args.no_supersede)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    verb = "would add" if dry else "added"
+    print(f"link{' (dry run)' if dry else ''}: {res['nodes']} live node(s) "
+          f"({res['vector_nodes']} vector, {res['keyword_nodes']} keyword); {verb} "
+          f"{res['edges_added']} similar edge(s) (had {res['edges_before']}); "
+          f"{'would supersede' if dry else 'superseded'} {res['superseded']} restatement(s)")
+    db = connect_ro(args.db) if dry else connect(args.db)
+    try:
+        for s in res["supersessions"]:
+            r = db.execute("SELECT content FROM memory_item WHERE id=?", (s["old"],)).fetchone()
+            print(f"  {short(s['old'])} -> {short(s['new'])} {s['mode']}={s['score']:.3f} "
+                  f"text={s['txt']:.3f}: {_cut(_flat(r['content']) if r else '', 100)}")
+    finally:
+        db.close()
+    if dry:
+        print("dry run: pass --apply to write (edges are derived; supersessions are "
+              "logged and undone with `unsupersede --id OLD`)")
+    return 0
+
+
+def apply_supersede_record(db, rec):
+    """Replay one `supersede` log record. Auto (restatement) supersessions
+    retire the old row without a cascade; manual ones and dedup merges
+    tombstone it (with cascade) as they always did."""
+    if rec.get("auto"):
+        _retire_restated(db, rec["old"], rec["new"], {"score": rec.get("score"),
+                                                      "txt": rec.get("txt"),
+                                                      "mode": rec.get("mode")},
+                         rec.get("at") or now_iso())
+        return
+    db.execute("UPDATE memory_item SET superseded_by=? WHERE id=?", (rec["new"], rec["old"]))
+    tombstone(db, rec["old"], f"superseded by {rec['new']}", at=rec.get("at"))
+
+
+_SUPERSEDE_REASONS = ("superseded by", "supersession key", "dedup merged into", "merged into")
+
+
+def unsupersede(db, eid, at=None):
+    """Put a superseded entry back in recall. Returns the id it was retired
+    by. A tombstone caused by the supersession is restored too; the pair is
+    remembered so automation never retires it again."""
+    at = at or now_iso()
+    r = db.execute("SELECT * FROM memory_item WHERE id=?", (eid,)).fetchone()
+    if not r:
+        raise ValueError(f"no entry {eid}")
+    by = r["superseded_by"]
+    if not by:
+        raise ValueError(f"{short(eid)} is not superseded")
+    md = _md_of(r)
+    rev = md.setdefault("supersede_reverted", [])
+    if by not in rev:
+        rev.append(by)
+    md.pop("auto_superseded", None)
+    db.execute("UPDATE memory_item SET superseded_by=NULL, metadata=?, updated=? WHERE id=?",
+               (json.dumps(md), at, eid))
+    if r["status"] == "rejected" and str(md.get("tombstone_reason", "")).startswith(
+            _SUPERSEDE_REASONS):
+        restore(db, eid, at)
+    return by
+
+
+def cmd_unsupersede(args):
+    db = connect(args.db)
+    at = now_iso()
+    try:
+        by = unsupersede(db, args.id, at)
+        db.commit()
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    finally:
+        db.close()
+    log_md(args.db, {"op": "unsupersede", "id": args.id, "was_by": by, "at": at},
+           f"unsupersede {short(args.id)} (was superseded by {short(by)})")
+    print(f"{short(args.id)} is live again (was superseded by {short(by)})")
+    return 0
+
+
+def expand_hits(db, scored, limit=None, source="", damp=None):
+    """One weighted hop. `scored` is search_rows output; returns 4-tuples
+    (row, score, sim, via) sorted by score, where via is the id of the hit a
+    neighbour was reached from ("" for direct hits). A neighbour scores
+    parent x min(1, edge weight) x damp, so it never outranks its parent."""
+    out = [(r, s, sm, "") for r, s, sm in scored]
+    if not EXPAND or not scored:
+        return out
+    damp = EXPAND_DAMP if damp is None else damp
+    base = scored[:limit] if limit else scored
+    have = {r["id"] for r, _, _ in scored}
+    cand = {}
+    for r, s, _ in base:
+        es = db.execute(
+            "SELECT object_id, weight FROM memory_edge WHERE subject_id=? AND weight>0 "
+            "AND predicate != 'distilled_from' UNION ALL "
+            "SELECT subject_id, weight FROM memory_edge WHERE object_id=? AND weight>0 "
+            "AND predicate != 'distilled_from'", (r["id"], r["id"])).fetchall()
+        for o, w in es:
+            if o in have:
+                continue
+            sc = s * min(1.0, float(w)) * damp
+            if sc > cand.get(o, (0.0, ""))[0]:
+                cand[o] = (sc, r["id"])
+    if not cand:
+        return out
+    ids = list(cand)
+    rows = []
+    for i0 in range(0, len(ids), 500):
+        chunk = ids[i0:i0 + 500]
+        q = ",".join("?" * len(chunk))
+        rows += db.execute(
+            f"SELECT * FROM memory_item WHERE id IN ({q}) AND status != 'rejected' "
+            "AND superseded_by IS NULL AND project != 'doc'", chunk).fetchall()
+    if source:
+        want = source.strip().lower()
+        rows = [r for r in rows if _source_of(r).lower() == want]
+    out += [(r, cand[r["id"]][0], 0.0, cand[r["id"]][1]) for r in rows]
+    out.sort(key=lambda x: x[1], reverse=True)
+    return out
+
+
+def graph_counts(db):
+    q = lambda sql, *a: db.execute(sql, a).fetchone()[0]
+    live = ("status != 'rejected' AND superseded_by IS NULL AND project != 'doc'")
+    try:
+        return {
+            "edges": q("SELECT COUNT(*) FROM memory_edge"),
+            "auto_links": q("SELECT COUNT(*) FROM memory_edge WHERE predicate=? AND source_id=?",
+                            LINK_PREDICATE, LINK_SOURCE),
+            "relate_edges": q("SELECT COUNT(*) FROM memory_edge WHERE predicate NOT IN "
+                              "('derived_from', 'distilled_from') AND NOT (predicate=? AND "
+                              "source_id=?)", LINK_PREDICATE, LINK_SOURCE),
+            "system_edges": q("SELECT COUNT(*) FROM memory_edge WHERE predicate IN "
+                              "('derived_from', 'distilled_from')"),
+            "live": q(f"SELECT COUNT(*) FROM memory_item WHERE {live}"),
+            "linked_live": q(f"SELECT COUNT(*) FROM memory_item m WHERE {live} AND EXISTS "
+                             "(SELECT 1 FROM memory_edge e WHERE e.predicate=? AND "
+                             "(e.subject_id=m.id OR e.object_id=m.id))", LINK_PREDICATE),
+            "superseded": q("SELECT COUNT(*) FROM memory_item WHERE superseded_by IS NOT NULL"),
+            "auto_superseded": q("SELECT COUNT(*) FROM memory_item WHERE superseded_by IS NOT "
+                                 "NULL AND json_extract(metadata, '$.auto_superseded') "
+                                 "IS NOT NULL"),
+        }
+    except sqlite3.OperationalError:
+        return {"edges": 0, "auto_links": 0, "relate_edges": 0, "system_edges": 0, "live": 0,
+                "linked_live": 0, "superseded": 0, "auto_superseded": 0}
+
+
+# ------------------------------------------------- 6.5: one host-hook entrypoint
+#
+# `hook pre` and `hook post` are the whole integration: two short-lived
+# commands the host runs inside its own turn. No daemon, no schedule, no
+# state outside the store.
+#
+#   hook pre   stdin: the incoming message (plain text, or a host event as
+#              JSON, e.g. Claude Code's UserPromptSubmit). 1) Deferred
+#              capture of the previous reply (--previous, or the host's
+#              transcript), for hosts with no post hook. 2) Recall for the
+#              message, printed for the TAIL of the prompt (next to the
+#              user's message), never written into a file the host injects
+#              at the top. 3) Attached files are refreshed in stable mode:
+#              pins + core only, byte-identical until that content changes,
+#              so the host's prompt-prefix cache is not busted every turn.
+#              4) Capture of the message itself (after recall, so it never
+#              recalls itself).
+#   hook post  stdin: the agent's output (or a host Stop event). Captures it
+#              and runs the bounded upkeep slice.
+#
+# A hook never blocks the host: every failure goes to stderr, exit 0.
+
+
+def _hook_input(raw):
+    """(text, event) from a hook's stdin: plain text, or a host's JSON event."""
+    s = (raw or "").strip()
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            for k in ("prompt", "message", "text", "output", "last_assistant_message",
+                      "response"):
+                if isinstance(obj.get(k), str) and obj[k].strip():
+                    return obj[k], obj
+            return "", obj
+    return raw or "", {}
+
+
+def _content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(c.get("text", "") for c in content
+                         if isinstance(c, dict) and c.get("type") == "text"
+                         and isinstance(c.get("text"), str))
+    return ""
+
+
+def transcript_last_reply(path, skip_prompt=""):
+    """The agent's last text message in a JSONL transcript (Claude Code's
+    format: one {"type": "user"|"assistant", "message": {...}} per line), or
+    "" when the newest turn has no reply yet."""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, TypeError):
+        return ""
+    skipped = False
+    for ln in reversed(lines):
+        try:
+            o = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        msg = o.get("message") if isinstance(o.get("message"), dict) else {}
+        kind = o.get("type") or msg.get("role")
+        text = _content_text(msg.get("content")).strip()
+        if kind == "assistant" and text:
+            return text
+        if kind == "user" and text:
+            if not skipped and skip_prompt and " ".join(text.split()) == \
+                    " ".join(skip_prompt.split()):
+                skipped = True  # the prompt this pre hook is answering
+                continue
+            return ""  # a user message with no reply after it
+    return ""
+
+
+def _hook_turn(speaker, text, session, source):
+    t = {"speaker": speaker, "text": text.strip()}
+    if session:
+        t["session"] = session
+    if source:
+        t["source"] = source
+    return t
+
+
+def hook_pre(db_path, message, session="", previous="", user_source="", agent_source="",
+             budget=250, limit=6, chars=220, capture=True, upkeep=False):
+    """Python form of `hook pre`. Returns the recall lines (a string, maybe
+    empty) for the tail of the prompt."""
+    if not os.path.exists(db_path):
+        init_db_quiet(db_path)
+    if capture and len((previous or "").strip()) >= 10:
+        post_turn(db_path, [_hook_turn("agent", previous, session, agent_source)],
+                  upkeep=upkeep)
+    out = pre_turn(db_path, message or "", budget, user_source, limit, chars,
+                   stable_attach=True)
+    if capture and len((message or "").strip()) >= 10:
+        post_turn(db_path, [_hook_turn("user", message, session, user_source)],
+                  upkeep=False)
+    return out
+
+
+def hook_post(db_path, output, session="", agent_source="", upkeep=True):
+    """Python form of `hook post`. Returns the stored ids."""
+    if not os.path.exists(db_path):
+        init_db_quiet(db_path)
+    if len((output or "").strip()) < 10:
+        return []
+    return post_turn(db_path, [_hook_turn("agent", output, session, agent_source)],
+                     upkeep=upkeep)
+
+
+RECALL_HEAD = "memorykit recall (ids: `memorykit get --id ID`):"
+
+
+def format_recall(out, fmt):
+    out = (out or "").strip()
+    if fmt == "json":
+        return json.dumps({"recall": out.splitlines() if out else []}, ensure_ascii=False)
+    if not out:
+        return ""
+    block = f"{RECALL_HEAD}\n{out}"
+    if fmt == "claude":
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                  "additionalContext": block}},
+                          ensure_ascii=False)
+    return block
+
+
+def cmd_hook(args):
+    try:
+        raw = args.text
+        if not raw and not sys.stdin.isatty():
+            raw = sys.stdin.read()
+        text, ev = _hook_input(raw)
+        session = args.session or str(ev.get("session_id") or "")
+        tpath = ev.get("transcript_path") or ""
+        if args.phase == "pre":
+            prev = args.previous
+            if not prev and args.previous_file:
+                try:
+                    with open(args.previous_file, encoding="utf-8", errors="replace") as fh:
+                        prev = fh.read()
+                except OSError as e:
+                    print(f"memorykit: hook pre: {e}", file=sys.stderr)
+            if not prev and tpath:
+                prev = transcript_last_reply(tpath, skip_prompt=text)
+            out = hook_pre(args.db, text, session=session, previous=prev,
+                           user_source=args.user_source, agent_source=args.agent_source,
+                           budget=args.budget, limit=args.limit, chars=args.chars,
+                           capture=not args.no_capture, upkeep=args.upkeep)
+            s = format_recall(out, args.format)
+            if s:
+                print(s)
+        else:
+            reply = ""
+            if isinstance(ev.get("last_assistant_message"), str):
+                reply = ev["last_assistant_message"]
+            elif tpath:
+                reply = transcript_last_reply(tpath)
+            elif not ev:
+                reply = text
+            ids = [] if args.no_capture else hook_post(
+                args.db, reply, session=session, agent_source=args.agent_source,
+                upkeep=not args.no_upkeep)
+            if args.format == "text":
+                print(f"stored {len(ids)}")
+            elif args.format == "json":
+                print(json.dumps({"stored": len(ids), "ids": list(ids)}))
+    except Exception as e:  # a memory problem must never block the host's turn
+        print(f"memorykit: hook {args.phase} skipped: {e}", file=sys.stderr)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=DEFAULT_DB)
@@ -5709,8 +6475,52 @@ def main():
     p.add_argument("--budget-chars", type=int, default=ATTACH_BUDGET,
                    help="cap on the recall part of the block (pins are never cut)")
     p.add_argument("--ingest", action="store_true", help="also watch-file the same file")
+    p.add_argument("--stable", action="store_true",
+                   help="6.5: block holds pins + core only, rewritten only when they change "
+                        "(prompt-cache safe; `hook pre` always renders this way)")
     _watch_opts(p)
     p.set_defaults(fn=cmd_attach)
+
+    p = sub.add_parser("hook", help="6.5: the one host-hook entrypoint (no daemon): "
+                                    "`hook pre` / `hook post`, message on stdin")
+    p.add_argument("phase", choices=["pre", "post"])
+    p.add_argument("--format", choices=["text", "claude", "json"], default="text",
+                   help="claude: Claude Code hook JSON (UserPromptSubmit additionalContext)")
+    p.add_argument("--text", default="", help="the message/output (default: stdin)")
+    p.add_argument("--session", default="", help="session key (default: the host's session_id)")
+    p.add_argument("--user-source", default="", help="source tag for the user's turns")
+    p.add_argument("--agent-source", default="", help="source tag for the agent's turns")
+    p.add_argument("--previous", default="",
+                   help="pre: the agent's previous reply, captured now (hosts with no post hook)")
+    p.add_argument("--previous-file", default="", help="pre: read the previous reply from a file")
+    p.add_argument("--budget", type=int, default=250)
+    p.add_argument("--limit", type=int, default=6)
+    p.add_argument("--chars", type=int, default=220)
+    p.add_argument("--no-capture", action="store_true", help="recall only; store nothing")
+    p.add_argument("--upkeep", action="store_true",
+                   help="pre: run the upkeep slice here (for hosts with no post hook)")
+    p.add_argument("--no-upkeep", action="store_true", help="post: skip the upkeep slice")
+    p.set_defaults(fn=cmd_hook)
+
+    p = sub.add_parser("link", help="6.5: connect a store's existing nodes (similar edges + "
+                                    "conservative supersession); dry run unless --apply")
+    p.add_argument("--backfill", action="store_true", help="(default and only mode)")
+    p.add_argument("--apply", action="store_true", help="write (default: dry run)")
+    p.add_argument("--dry-run", action="store_true", help="explicit dry run (the default)")
+    p.add_argument("--k", type=int, default=None, help=f"links per node (default {LINK_K})")
+    p.add_argument("--cos", type=float, default=None,
+                   help=f"cosine cutoff (default {LINK_COS})")
+    p.add_argument("--lex", type=float, default=None,
+                   help=f"keyword-mode Jaccard cutoff (default {LINK_LEX})")
+    p.add_argument("--no-supersede", action="store_true",
+                   help="links only; no restatement supersession")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_link)
+
+    p = sub.add_parser("unsupersede", help="6.5: undo a supersession (logged; the "
+                                           "pair is never auto-superseded again)")
+    p.add_argument("--id", required=True, help="the superseded (old) entry")
+    p.set_defaults(fn=cmd_unsupersede)
 
     p = sub.add_parser("detach", help="v6: remove the managed block and the registration")
     p.add_argument("--context-file", action="append")
@@ -5884,7 +6694,7 @@ def main():
         return args.fn(args)  # 6.2: no migrate, no id expansion, no lock, no writes
     if args.cmd not in ("init", "reindex", "doctor", "version", "upgrade",
                         "pre-turn", "post-turn", "install", "capture-doc",
-                        "doc-restore") and not os.path.exists(args.db):
+                        "doc-restore", "hook") and not os.path.exists(args.db):
         print(f"no database at {args.db} — run `init` first", file=sys.stderr)
         return 1
     if not _REPLAYING and os.path.exists(args.db) and args.cmd not in ("upgrade", "install"):
@@ -5893,7 +6703,8 @@ def main():
         except ValueError as e:
             print(f"ERROR: {e}", file=sys.stderr)
             return 2
-    if args.cmd in READ_ONLY_CMDS or args.cmd in ("init", "pre-turn", "post-turn", "upkeep"):
+    if args.cmd in READ_ONLY_CMDS or args.cmd in ("init", "pre-turn", "post-turn", "upkeep",
+                                                  "hook"):
         return args.fn(args)  # read-only, or locks its own write sections
     with writer_lock(args.db):
         return args.fn(args)

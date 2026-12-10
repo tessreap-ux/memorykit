@@ -299,7 +299,8 @@ def t_coverage_wording():
 
 def t_meta():
     rc, out, _ = run("version")
-    check("version 6.2.2", rc == 0 and out.strip() == "6.2.2", out)
+    v = tuple(int(x) for x in out.strip().split(".")) if rc == 0 else ()
+    check("version 6.2.2 or later", v >= (6, 2, 2), out)
 
 
 def main():

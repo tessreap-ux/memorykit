@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "memorykit --db \"$HOME/.memorykit/claude.db\" hook pre --format claude --user-source user --agent-source claude",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "memorykit --db \"$HOME/.memorykit/claude.db\" hook post --format claude --agent-source claude",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

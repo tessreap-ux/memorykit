@@ -48,6 +48,131 @@ rows) and 2 with no database (6.2.1; `--json` adds `query.present`); plain
 `coverage` exits 0. See INTEGRATE.md. `attach` / `install --primary` below are optional, for hosts
 that inject files.
 
+## Hooking it in (6.5)
+
+Memory only works if it runs every turn without the agent remembering to call
+it. 6.5 gives every host one stable entrypoint and runs it **inside the host's
+own turn**: two short-lived commands, no daemon, no schedule, nothing left
+running between turns.
+
+```sh
+echo "$USER_MESSAGE" | memorykit --db memory.db hook pre    # start of turn
+echo "$AGENT_OUTPUT" | memorykit --db memory.db hook post   # end of turn
+```
+
+- `hook pre` reads the incoming message on stdin (plain text, or a host event
+  as JSON). It captures the previous reply if the host has no post hook
+  (`--previous TEXT`, `--previous-file F`, or the host's transcript), prints the
+  recall block for this message, refreshes any attached file in stable mode,
+  then stores the message as the user's (after recall, so it never recalls
+  itself). `--format claude` prints Claude Code's `UserPromptSubmit` JSON;
+  `--no-capture` only recalls.
+- `hook post` reads the agent's output (or a host `Stop` event), stores it as
+  the agent's, and runs one bounded upkeep step.
+- Both always exit 0. A memory problem goes to stderr and never blocks a turn.
+- Cold path: one Python process. Keyword mode is a few hundred ms; vector mode
+  adds loading the embedding model once per call (see the release notes for
+  measured numbers). A custom loop that imports memorykit pays that once.
+
+### Cache-safe placement
+
+Hosts cache the prompt prefix (system prompt, injected files). Anything that
+changes every turn near the top of the prompt throws that cache away, every
+turn. So:
+
+- **Per-turn recall goes at the tail**: `hook pre` prints it for the host to put
+  next to the user's message (Claude Code `additionalContext`, the wrapper
+  below appends it after the message). It is never written into a file the host
+  injects at the top.
+- **The attached file holds only slow-changing content.** `hook pre` renders
+  attached blocks in stable mode: pins plus core entries (salience >=
+  `MEMORYKIT_ATTACH_CORE_SALIENCE`, default 9) in a fixed order, no per-turn
+  recall, no timestamps. The file is byte-identical from turn to turn and is
+  rewritten only when a pin or a core entry actually changes.
+  `attach --stable` makes plain `pre-turn` render the same way. Without
+  `--stable`, `pre-turn` keeps its 6.x behaviour (recall in the block).
+
+### Per host
+
+**Claude Code.** Merge `adapters/claude-code/settings.json` into
+`~/.claude/settings.json`:
+
+```json
+{"hooks": {
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command":
+    "memorykit --db \"$HOME/.memorykit/claude.db\" hook pre --format claude --user-source user --agent-source claude"}]}],
+  "Stop": [{"hooks": [{"type": "command", "command":
+    "memorykit --db \"$HOME/.memorykit/claude.db\" hook post --format claude --agent-source claude"}]}]}}
+```
+
+Optional pins/core in CLAUDE.md: `memorykit --db ~/.memorykit/claude.db attach
+--stable --context-file ~/.claude/CLAUDE.md`.
+
+**Any CLI agent.** Wrap its turn:
+
+```sh
+echo "what did Dana say about Lisbon?" | MK_DB=~/mem.db adapters/generic/mk-wrap.sh -- my-agent --flag
+```
+
+The agent gets the message, then the recall block, on stdin; its stdout is
+printed and captured. `MEMORYKIT="python3 /path/memorykit.py"` if memorykit is
+not on PATH.
+
+**A custom agent loop (Python).**
+
+```python
+from mk_hook import MemoryHooks          # adapters/python/mk_hook.py
+mem = MemoryHooks("memory.db", user_source="user", agent_source="agent")
+prompt = message + mem.pre(message)      # recall appended at the tail
+reply = model(system_prompt, prompt)
+mem.post(reply)
+```
+
+In-process, so the embedding model loads once per process, not once per turn.
+
+**A host with no hooks at all.** The honest fallback, still no daemon: the
+agent runs one command at the start of each turn, passing the previous reply,
+which captures it late but loses nothing:
+
+```sh
+memorykit --db memory.db hook pre --upkeep --previous-file last_reply.txt <<< "$MESSAGE"
+```
+
+and, if the host injects a fixed file every turn, `attach --stable
+--context-file THAT_FILE` keeps pins and core there without busting its cache.
+If the host can neither run a command per turn nor inject a file, memorykit
+cannot recall automatically; `brief --query` is the one-call manual hook.
+
+## The graph builds itself (6.5)
+
+Memories are nodes in a weighted graph, and from 6.5 the graph is built by the
+same calls that store the nodes:
+
+- **Links.** Every capture, post-turn, watch-file line and distilled entry is
+  linked to its top-k neighbours above a cutoff with an undirected `similar`
+  edge whose weight is the similarity (cosine with vectors, token Jaccard
+  without). Defaults: `MEMORYKIT_LINK_K=3`, `MEMORYKIT_LINK_COS=0.80`,
+  `MEMORYKIT_LINK_LEX=0.30` (and at least 3 shared words); `MEMORYKIT_LINK=0`
+  turns it off. These edges are derived data, like the vector cache: tagged
+  `source_id=auto`, not logged, rebuilt by `reindex`.
+- **Supersession, conservatively.** A new row that restates an older one in the
+  same lane (same project, type, provenance and source; cosine >= 0.97 and text
+  similarity >= 0.92, or text >= 0.97 without vectors; no changed number, id or
+  negation; never pinned, protected, mirrored or doc rows) retires the older
+  row: `superseded_by` plus the reversible quarantine status, no cascade.
+  Nothing is deleted (`get` still reads it). Each one is a logged `supersede`
+  record with `auto: true` and its scores, survives `reindex`, and is undone
+  with `unsupersede --id OLD` (that pair is never auto-retired again).
+  `MEMORYKIT_AUTO_SUPERSEDE=0` turns it off.
+- **Recall takes one hop.** `search`, `pre-turn`, `hook pre`, `brief` and the
+  attach block add neighbours of their hits: score = hit x edge weight x
+  `MEMORYKIT_EXPAND_DAMP` (0.6), competing for the same slots and the same
+  token budget. A hop line says `(via <id>)`. `MEMORYKIT_EXPAND=0` turns it off.
+- **Existing stores.** `memorykit --db memory.db link --backfill` is a dry run
+  that says what it would add; `--apply` writes. Running it twice adds nothing.
+- `health` (`graph`) and `doctor` report edge and supersession counts.
+  `quarantine --degrees` never walks auto `similar` edges.
+
 ## Primary mode (6.0)
 
 5.x printed recall on stdout and trusted the host to put it in front of the
@@ -163,7 +288,9 @@ mk.post_turn("memory.db", [
 ])
 ```
 
-Ready adapters live in `adapters/`: a generic shell pair (`generic/hooks.sh`)
+Ready adapters live in `adapters/`: Claude Code hooks (`claude-code/`), a
+wrapper for any CLI agent (`generic/mk-wrap.sh`), an in-process Python helper
+(`python/mk_hook.py`), a generic shell pair (`generic/hooks.sh`)
 and a batch adapter that turns a chat-log export (JSON lines of
 `{id, role, time, text}`) into one `post_turn` call (`chatlog/`).
 
@@ -213,9 +340,12 @@ running it twice is harmless. Then delete any cron or end-of-day call to
 |---|---|
 | `brief` | 6.2: strictly read-only recall in one call, no attach/install: ≤ `--chars` (400) of ranked source lines with `file:line` (or `source/session#id`) refs; exit 1 + a one-line absent-vs-unranked hint. The universal zero-mount hook. 6.2.2: `brief PATHS` reads files/dirs with no store (BM25, `path:line`, nothing written; exit 2 for a missing path or PATHS with `--db`); `--json`. |
 | `coverage` | 6.2: read-only report of what a corpus (files, dirs, or the DB) cannot answer: files, bytes, units (6.2.2: `N units (1 per file)` over paths, `N stored rows` over the DB), proper nouns, quoted lines, dates, speakers, `thin:` gaps; `--query X` says if X is in the corpus at all and exits 0 present / 1 absent / 2 no DB (6.2.1); `--json` (adds `query.present`, `query.status`). Also printed once on stderr before a corpus's first index. |
+| `hook pre`, `hook post` | 6.5: the one host-hook entrypoint (message / output on stdin, `--format text\|claude\|json`); recall for the tail of the prompt, stable attach, deferred capture. Always exits 0. See "Hooking it in". |
+| `link --backfill` | 6.5: connect an existing store (similar edges + restatement supersession); dry run unless `--apply`; idempotent. |
+| `unsupersede` | 6.5: put a superseded entry back in recall (logged; the pair is never auto-retired again). |
 | `pre-turn` | Start-of-turn tail check, mirror watched files, recall within `--budget` tokens, rewrite attached blocks; `--prefer-source NAME` reserves two slots for that speaker; `--pins` prints pins first; `--no-tail` skips the tail check; `--no-attach` skips mirroring and block writes. |
 | `install --primary` | 6.0: upgrade/create, `watch-file` + `attach` in one step, print the host's per-turn calls. |
-| `attach`, `detach` | 6.0: keep (or remove) the managed block in a file the host injects. |
+| `attach`, `detach` | 6.0: keep (or remove) the managed block in a file the host injects. 6.5: `attach --stable` keeps only pins and core there, rewritten only when they change. |
 | `pin`, `unpin` | 6.0: always-in-view entries, exempt from gc/dedup/merge/quarantine. |
 | `watch-file` | 6.0: mirror a host memory file; trimmed lines are kept (`--stop` to stop). |
 | `capture-doc`, `doc-restore`, `doc-list` | 6.1: version a document before a doc-write tool writes it (snapshot + unified diffs); restore any version byte for byte from the DB or the log alone. |
@@ -227,7 +357,7 @@ running it twice is harmless. Then delete any cron or end-of-day call to
 | `supersede`, `feedback`, `promote`, `relate`, `weigh`, `merge`, `quarantine` | Corrections and graph operations; all reversible. |
 | `gc`, `dedup`, `sleep`, `end-session` | Full-table passes from 4.x. Kept for manual audits; never required. |
 | `health`, `doctor`, `bench` | Read-only checks: backlog, journal, log/DB drift, deps, recall@k. |
-| `reindex`, `backfill`, `correlate` | Rebuild from markdown, add vectors later, audit curated notes. |
+| `reindex`, `backfill`, `correlate` | Rebuild from markdown (6.5: then relink and `repair --apply`), add vectors later, audit curated notes. |
 
 ## Benchmarks
 

@@ -1,5 +1,86 @@
 # Changelog
 
+## 6.5.0
+
+Two gaps closed: the store had an edge table but nothing filled it, and recall
+only happened if the host remembered to call pre-turn and post-turn. No schema
+change; every existing command keeps working.
+
+**The graph builds itself.**
+- Every call that stores a node also links it, in the same process: capture,
+  post-turn (journal replay), watch-file / capture-doc mirroring, and distill.
+  The new node gets an undirected `similar` edge (`source_id=auto`, weight =
+  similarity) to each of its top-k neighbours above a cutoff: cosine with
+  vectors, token Jaccard (at least 3 shared words) without. Defaults
+  `MEMORYKIT_LINK_K=3`, `MEMORYKIT_LINK_COS=0.80`, `MEMORYKIT_LINK_LEX=0.30`;
+  `MEMORYKIT_LINK=0` turns linking off. Auto edges are derived data like the
+  vector cache: not logged, recomputed by `reindex`.
+- Conservative auto-supersession: a new row that is a near-restatement of an
+  older row in the same lane (same project, type, provenance and source;
+  cosine >= 0.97 and text >= 0.92, or text >= 0.97 in keyword mode; no
+  differing number- or id-bearing word, no negation, at most one content word
+  in ten different; never pinned, protected, mirrored or doc rows) retires the
+  older one: `superseded_by` and the reversible quarantine status, without a
+  cascade. Nothing is deleted. Logged as `supersede` with `auto: true`, the
+  scores and the mode; replayed by `reindex` and `repair`.
+  `MEMORYKIT_AUTO_SUPERSEDE=0` turns it off.
+- New `unsupersede --id OLD`: puts a superseded entry back in recall (any kind
+  of supersession; restores the tombstone it caused), logged and replayed. The
+  pair is remembered and never auto-retired again.
+- Recall takes one weighted hop: `search`, `pre-turn`, `brief` and the attach
+  block add the neighbours of their hits at hit score x edge weight x
+  `MEMORYKIT_EXPAND_DAMP` (0.6). A neighbour never outranks the hit it came
+  from, competes for the same slots and the same token budget, and is shown
+  as `(via <id>)`. `MEMORYKIT_EXPAND=0` turns it off. A neighbour does not
+  count as a retrieval hit for use-based distillation.
+- New `link --backfill [--apply] [--k N] [--cos X] [--lex X] [--no-supersede]
+  [--json]` connects an existing store through the same rules. Dry run by
+  default (writes nothing, not even caches); idempotent.
+- `health` gains a `graph` object (edges, auto links, relate edges, system
+  edges, live and linked live nodes, superseded, auto superseded); `doctor`
+  prints a `graph:` line and warns when a store with rows has no edges.
+- `quarantine --degrees` no longer walks auto `similar` edges, and `merge` no
+  longer carries them onto the kept node: they are recall hints, not
+  provenance.
+- `reindex` now ends with a relink and a `repair --apply` pass, so the rebuilt
+  store and its log do not drift.
+
+**One host-hook entrypoint, no daemon.**
+- New `hook pre` / `hook post`. `pre` reads the incoming message on stdin
+  (plain text or a host's JSON event), captures the previous reply when the
+  host has no post hook (`--previous`, `--previous-file`, or the transcript at
+  `transcript_path`), prints the recall block, refreshes attached files in
+  stable mode, then stores the message (after recall, so it never recalls
+  itself). `post` stores the agent's output (`last_assistant_message`, the
+  transcript, or stdin) and runs one bounded upkeep step. `--format
+  text|claude|json`; `--no-capture`; `--upkeep` for hosts with no post hook.
+  Both always exit 0; failures go to stderr. The previous reply captured late
+  by `pre` and the same reply from `post` have the same id, so it is stored
+  once.
+- Prompt-cache safety: per-turn recall is printed for the tail of the prompt
+  and never written into an injected file. Attached files rendered by `hook
+  pre` (or registered with the new `attach --stable`) hold only pins and core
+  entries (salience >= `MEMORYKIT_ATTACH_CORE_SALIENCE`, default 9) in a fixed
+  order, with no timestamps, so the file is byte-identical across turns until
+  that content changes. `pre-turn` without `--stable` keeps its 6.x per-turn
+  block.
+- Adapters: `adapters/claude-code/` (UserPromptSubmit / Stop settings),
+  `adapters/generic/mk-wrap.sh` (wraps any CLI agent's turn) and
+  `adapters/python/mk_hook.py` (in-process `pre` / `post` for a custom loop).
+  README: new "Hooking it in" with per-host setup, the cache-safe placement,
+  and the honest fallback for hosts with no hooks.
+- Python API: `hook_pre`, `hook_post`, `format_recall`, `graph_link`,
+  `link_backfill`, `expand_hits`, `unsupersede`.
+
+**Tests.** New test_v65.py (linking on every write path, supersession and its
+guards, reindex and unsupersede, the hop and its budget, backfill dry run /
+apply / idempotence / a 6.2.2 store, health and doctor counts, hook text and
+Claude Code formats, transcript deferred capture, byte-stable attach file,
+adapters). Older suites: the reindex edge comparison now compares logged edges
+only (auto links are derived); the duplicate fixture for `quarantine --scan`
+comes from a second source (a same-source copy is now retired on write);
+version checks accept later releases.
+
 ## 6.2.2
 
 Bug fixes, no schema change.

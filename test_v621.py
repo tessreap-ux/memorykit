@@ -209,8 +209,8 @@ def t_upgrade_from_620():
 
 def t_meta():
     rc, out, _ = run("x", "version")
-    check("version is 6.2.x with x >= 1 (6.2.1 or a later 6.2 bug-fix)",
-          out.strip().startswith("6.2.") and out.strip() not in ("6.2.0",), out)
+    v = tuple(int(x) for x in out.strip().split(".")) if out.strip() else ()
+    check("version is 6.2.1 or later", v >= (6, 2, 1), out)
     rc, out, _ = run("x", "coverage", "--help")
     flat = " ".join(out.split())  # argparse wraps help text
     check("coverage --help names the exit codes", "1 absent" in flat and "2 no database" in flat,

@@ -1,3 +1,21 @@
+# Updating memorykit in place (6.2.2 -> 6.5.0)
+
+No schema change and no migration: replace the engine file
+(`<prefix>/lib/memorykit.py` for an install.sh install). Copy the new
+`adapters/` if you want them.
+
+- New captures are linked and may auto-supersede a same-lane restatement from
+  now on. Connect what is already stored with
+  `memorykit --db <db> link --backfill` (dry run) then `--apply`.
+- `search` / `pre-turn` lines may include hop neighbours, marked `(via <id>)`.
+  `MEMORYKIT_EXPAND=0` restores 6.2 output.
+- `health` JSON gains `graph`; `doctor` gains a `graph:` line.
+- `reindex` prints two more lines (`relinked:`, `repair:`).
+- To wire recall in automatically, see README "Hooking it in" (`hook pre` /
+  `hook post`).
+- Rollback: put the 6.2.2 `memorykit.py` back. 6.2.2 reads a 6.5 store
+  (edges are ordinary rows; auto supersessions replay as plain supersessions).
+
 # Updating memorykit in place (6.2.1 -> 6.2.2)
 
 No schema change and no migration: replace the engine file

@@ -28,6 +28,15 @@ Or: `pip install .` / `pip install .[vector]` (console script `memorykit`).
 Point it at a database with `--db PATH` or `MEMORYKIT_DB=PATH`.
 One database per agent identity is the intended use.
 
+## 6.5: one entrypoint, `hook pre` / `hook post`
+The simplest wiring from 6.5: pipe the user's message to
+`memorykit hook pre` before the model answers (put what it prints AFTER the
+message, at the tail of the prompt, never in a file injected at the top) and
+the model's output to `memorykit hook post` after. Both always exit 0.
+Claude Code, a generic CLI wrapper and a Python helper are in `adapters/`;
+README "Hooking it in" has copy-paste setup and the fallback for hosts with
+no hooks. The two-call contract below is what those wrap, and still works.
+
 ## The integration contract (2 hooks, no session end)
 Any host works if it can run a shell command (or import the module) at
 these two points. There is no third hook and no nightly job.

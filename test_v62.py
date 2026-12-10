@@ -407,7 +407,8 @@ def t_upgrade_from_610():
 
 def t_meta():
     rc, out, _ = run("x", "version")
-    check("version is 6.2.x (6.2.0 or a 6.2 bug-fix)", out.strip().startswith("6.2."), out)
+    v = tuple(int(x) for x in out.strip().split(".")[:2]) if out.strip() else (0, 0)
+    check("version is 6.2 or later (6.2.0, a 6.2 bug-fix, or a later release)", v >= (6, 2), out)
     rc, out, _ = run("x", "--help")
     check("help lists brief and coverage", "brief" in out and "coverage" in out)
     docs = open(os.path.join(HERE, "INTEGRATE.md"), encoding="utf-8").read()

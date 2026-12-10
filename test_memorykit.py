@@ -741,18 +741,24 @@ def run_mode(mode):
     mf = k.sql("SELECT json_extract(metadata,'$.merged_from[0].id') FROM memory_item WHERE id=?", (b["id"],))[0][0]
     check("merge: drop superseded, its edges moved to keep, lineage recorded",
           row == ("rejected", b["id"]) and moved and mf == e["id"], f"{row} {moved} {mf}")
+    # 6.5: auto `similar` links are derived (like the vector cache) and are
+    # recomputed by reindex, so this compares the logged edges only.
+    MANUAL = " AND NOT (predicate='similar' AND COALESCE(source_id, '')='auto')"
     before = sorted(k.sql("SELECT subject_id, predicate, object_id, weight FROM memory_edge"
-                          " WHERE project='graph'"))
+                          " WHERE project='graph'" + MANUAL))
     sb = snapshot(k)
     os.remove(k.db)
     k.run("reindex", "--force")
     after = sorted(k.sql("SELECT subject_id, predicate, object_id, weight FROM memory_edge"
-                         " WHERE project='graph'"))
+                         " WHERE project='graph'" + MANUAL))
     sa = [r[:6] for r in snapshot(k)]
     check("reindex: graph edges, weights, salience and merges rebuild from markdown",
           before == after and [r[:6] for r in sb] == sa, f"{before==after} {set(map(tuple,[r[:6] for r in sb]))^set(map(tuple,sa))}")
     dup1, _, _ = k.cap("user", "Exact duplicate line for the scan check about pier nine.")
-    dup2, _, _ = k.cap("user", "Exact duplicate line for the scan check about pier nine.")
+    # 6.5: a same-lane restatement is auto-superseded on capture, so the
+    # second copy comes from another source to stay a live duplicate.
+    dup2, _, _ = k.cap("user", "Exact duplicate line for the scan check about pier nine.",
+                       "--source", "second-copy")
     rc, out, _ = k.run("quarantine", "--scan")
     check("quarantine --scan: reports duplicate pairs" if vec else "quarantine --scan: runs without vectors",
           rc == 0 and (("duplicate" in out) if vec else True), out.strip()[:120])
