@@ -101,9 +101,24 @@ sources, then a `thin:` verdict naming the gaps, e.g.
 
     18 files, 120 KB, 412 rows, 1 proper noun, 0 quoted lines, 9 dates, 0 speakers, 18 sources; thin: 0 quoted lines: verbatim recall impossible; ...
 
-With no paths it reads the DB's live rows. `--query Sienna` adds one line with
-the exact and case-insensitive counts, so "the index can't find Sienna" and
-"the corpus never had Sienna" are told apart in one call. The same report
+With no paths it reads the DB's live rows. `--query Sienna` adds the exact and
+case-insensitive counts and one `present:` / `absent:` line (the same wording as
+`brief`), so "the index can't find Sienna" and "the corpus never had Sienna" are
+told apart in one call.
+
+Exit codes (6.2.1), so a wrapper branches on `$?` instead of parsing text:
+
+| command | 0 | 1 | 2 |
+|---|---|---|---|
+| `coverage --query X` | X is in the corpus | X is absent (0 of N rows) | no database |
+| `coverage` (no `--query`) | report printed | no database | - |
+| `brief --query X` | hits printed | no hits (absent or unranked; one line says which) | no database / bad `--chars` |
+
+    if memorykit --db "$DB" coverage --query "$TERM" >/dev/null; then
+        echo "in the corpus"; else [ $? -eq 1 ] && echo "absent"; fi
+
+`--json` with `--query` carries `query.present` (true/false), `query.status`
+(`present`/`absent`), `query.message` and `exit`. The same report
 prints once on stderr (never stdout) before the first index of a corpus:
 `watch-file` of a new file, the first `capture-doc` of a name, `reindex`,
 `backfill`. `MEMORYKIT_COVERAGE=0` turns that off.
@@ -192,7 +207,9 @@ crash and upgrade checks; `python3 test_v6.py` runs the primary-mode checks
 (attach, pins, watch-file, 5.0.8 upgrade, concurrency, a 77 KB end-to-end);
 `python3 test_v61_miso.py` runs the 6.1 capture-doc and inline-upkeep checks;
 `python3 test_v62.py` runs the 6.2 `brief` and `coverage` checks (and a 6.1.0
-upgrade). Set `MEMORYKIT_TEST_VECTOR=1` for vector mode.
+upgrade); `python3 test_v621.py` runs the 6.2.1 `coverage --query` exit-code checks
+(present, absent, `--json`, no database, and a 6.2.0 -> 6.2.1 upgrade).
+Set `MEMORYKIT_TEST_VECTOR=1` for vector mode.
 
 ## Files
 memorykit.py (engine) · schema.sql · config.example.json · install.sh ·

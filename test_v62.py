@@ -146,8 +146,8 @@ def t_coverage_rich():
           q.get("exact") == 0 and q.get("case_insensitive") == 1
           and q.get("verdict", "").startswith("present"), q)
     rc, out, _ = run(os.path.join(d, "x.db"), "coverage", f, "--query", "Ottoline")
-    check("coverage --query absent: one line says the corpus never had it",
-          rc == 0 and "'Ottoline': 0 exact, 0 case-insensitive" in out
+    check("coverage --query absent: one line says the corpus never had it (6.2.1: exit 1)",
+          rc == 1 and "'Ottoline': 0 exact, 0 case-insensitive" in out
           and "never had it" in out, out.strip())
 
 
@@ -407,7 +407,7 @@ def t_upgrade_from_610():
 
 def t_meta():
     rc, out, _ = run("x", "version")
-    check("version is 6.2.0", out.strip() == "6.2.0", out)
+    check("version is 6.2.x (6.2.0 or a 6.2 bug-fix)", out.strip().startswith("6.2."), out)
     rc, out, _ = run("x", "--help")
     check("help lists brief and coverage", "brief" in out and "coverage" in out)
     docs = open(os.path.join(HERE, "INTEGRATE.md"), encoding="utf-8").read()

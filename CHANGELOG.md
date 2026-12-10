@@ -1,5 +1,29 @@
 # Changelog
 
+## 6.2.1
+
+Bug fix: `coverage --query` exit codes. In 6.2.0, `coverage --query X` exited 0
+whether or not X was in the corpus, so a shell wrapper could only branch by
+parsing English. `brief --query` already exited 1 on no hits.
+
+- **`coverage --query X` exit codes**: 0 when X is in the corpus (any
+  case-insensitive match), **exit 1 when it is absent** (0 of N rows), 2 when
+  there is no database (was 1, now distinct from "absent"). Works the same for
+  `coverage PATHS --query X`. A blank `--query` is plain coverage.
+- Same wording and distinction as `brief`: a new last line reads
+  `absent: 'X' is absent from the corpus (0 of N rows); the corpus never had it`
+  or `present: 'X' is in the corpus (M mentions in R rows); if search misses it,
+  ranking is the gap`. `brief`'s no-hit line is built by the same function
+  (its text is unchanged). The 6.2.0 `query 'X': ...` count line stays.
+- `--json` with `--query` adds `query.present` (bool), `query.status`
+  (`"present"` / `"absent"`), `query.message`, `query.of_rows` and a top-level
+  `exit` (the exit code). All 6.2.0 fields are kept.
+- Unchanged: plain `coverage` (no `--query`) exits 0, or 1 with no database,
+  as in 6.2.0; `--json` without `--query` has the 6.2.0 shape. No schema change.
+- Tests: new test_v621.py (present, absent, `--json`, paths, empty store, no
+  database, blank query, 6.2.0 -> 6.2.1 upgrade with no rows lost); test_v62.py
+  now expects exit 1 for its absent `--query` check.
+
 ## 6.2.0
 
 From an iLands agent's review (goal: universal plug and play for hosts that

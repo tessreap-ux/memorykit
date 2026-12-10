@@ -1,3 +1,14 @@
+# Updating memorykit in place (6.2.0 -> 6.2.1)
+
+No schema change and no migration: replace the engine file
+(`<prefix>/lib/memorykit.py` for an install.sh install).
+
+- `coverage --query X` now exits 1 when X is absent (was 0) and 2 with no
+  database (was 1). If a script ran it under `set -e`, or treated any non-zero
+  as an error, handle exit 1 as "absent". Plain `coverage` is unchanged.
+- Its human output gains one `present:` / `absent:` line after the count line.
+- Rollback: put the 6.2.0 `memorykit.py` back. The store is unchanged.
+
 # Updating memorykit in place (6.1.0 -> 6.2.0)
 
 No schema change and no migration: replace the engine file

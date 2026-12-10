@@ -82,7 +82,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "6.2.0"
+VERSION = "6.2.1"
 SCHEMA_VERSION = 6
 
 # Provenance -> (entry type, default confidence). Agent-originated content
@@ -5113,10 +5113,28 @@ def coverage_stats(units, query=""):
     out["verdict"] = "thin" if thin else "ok"
     if q:
         out["query"] = {"term": q, "exact": q_exact, "case_insensitive": q_ci,
-                        "rows": q_rows,
+                        "rows": q_rows, "of_rows": rows,
+                        "present": bool(q_ci),
+                        "status": "present" if q_ci else "absent",
                         "verdict": "absent: the corpus never had it" if not q_ci else
                         "present: if search misses it, ranking is the gap"}
+        out["query"]["message"] = query_presence(q, out)
     return out
+
+
+def query_presence(query, c, ranked=None):
+    """6.2.1: the one sentence `brief` and `coverage --query` share to tell
+    "absent from the corpus" from "present but unranked". ranked=False is
+    brief's no-hit case (search ran and the term did not rank); None is
+    coverage, which counts but does not rank."""
+    q = c["query"]
+    if not q["case_insensitive"]:
+        return (f"{query!r} is absent from the corpus "
+                f"(0 of {c['rows']} rows); the corpus never had it")
+    found = f"{query!r} is in the corpus ({q['case_insensitive']} mentions in {q['rows']} rows)"
+    if ranked is False:
+        return found + " but did not rank; try `search` or other words"
+    return found + "; if search misses it, ranking is the gap"
 
 
 def _kb(n):
@@ -5135,7 +5153,8 @@ def coverage_line(c, label=""):
     if "query" in c:
         q = c["query"]
         s += (f"\nquery {q['term']!r}: {q['exact']} exact, {q['case_insensitive']} "
-              f"case-insensitive in {q['rows']} rows ({q['verdict']})")
+              f"case-insensitive in {q['rows']} rows ({q['verdict']})"
+              f"\n{q['status']}: {q['message']}")
     return s
 
 
@@ -5234,7 +5253,9 @@ def cmd_coverage(args):
     else:
         if not os.path.exists(args.db):
             print(f"no database at {args.db}", file=sys.stderr)
-            return 1
+            # 6.2.1: with --query, 1 means "absent", so a missing store is 2
+            # (as in brief); plain coverage keeps its 6.2.0 exit 1
+            return 2 if (args.query or "").strip() else 1
         db = connect_ro(args.db)
         try:
             units = db_units(db)
@@ -5246,11 +5267,17 @@ def cmd_coverage(args):
     if nfiles is not None:
         c["files"] = nfiles
     c["corpus"] = label
+    # 6.2.1: --query exits 1 when the term is absent (0 of N rows), 0 when
+    # present, so a wrapper branches on $? instead of parsing English. Plain
+    # coverage (no --query) always exits 0, as in 6.2.0.
+    rc = 1 if "query" in c and not c["query"]["present"] else 0
+    if "query" in c:
+        c["exit"] = rc
     if args.json:
         print(json.dumps(c, ensure_ascii=False))
     else:
         print(coverage_line(c))
-    return 0
+    return rc
 
 
 def _ref_for(r, file_cache):
@@ -5320,14 +5347,7 @@ def brief(db_path, query, chars=BRIEF_CHARS, limit=BRIEF_LIMIT):
         hint = ""
         if not lines:
             c = coverage_stats(db_units(db), query)
-            q = c["query"]
-            if not q["case_insensitive"]:
-                hint = (f"no hits: {query!r} is absent from the corpus "
-                        f"(0 of {c['rows']} rows); the corpus never had it")
-            else:
-                hint = (f"no hits: {query!r} is in the corpus ({q['case_insensitive']} "
-                        f"mentions in {q['rows']} rows) but did not rank; "
-                        "try `search` or other words")
+            hint = "no hits: " + query_presence(query, c, ranked=False)
         return lines, hint
     finally:
         db.close()
@@ -5719,7 +5739,8 @@ def main():
 
     p = sub.add_parser("coverage", help="6.2: what a corpus cannot answer (read-only)")
     p.add_argument("paths", nargs="*", help="source files or dirs; none = the DB's live rows")
-    p.add_argument("--query", default="", help="does this term appear in the corpus at all")
+    p.add_argument("--query", default="", help="does this term appear in the corpus at all "
+                                               "(exit 0 present, 1 absent, 2 no database)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_coverage)
 
