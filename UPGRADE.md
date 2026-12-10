@@ -1,3 +1,21 @@
+# Updating memorykit in place (6.2.1 -> 6.2.2)
+
+No schema change and no migration: replace the engine file
+(`<prefix>/lib/memorykit.py` for an install.sh install).
+`memorykit --db <db> upgrade` is safe and changes nothing on a 6.2.1 store.
+
+- New, optional: `brief PATHS --query X` reads files and directories with no
+  store. `brief --db` output is unchanged. `brief PATHS` together with an
+  explicit `--db` exits 2, so a wrapper that always passes `--db` (e.g. an
+  `hmk`-style alias) must call plain `memorykit brief PATHS ...` for files.
+- `coverage` human text: over PATHS, `N rows` became `N units (1 per file)` and
+  the query lines say `files`; over a store, `N rows` became `N stored rows`.
+  If a script parsed that line, switch it to `--json`. JSON keeps every 6.2.1
+  field and adds `unit`, `units`, `query.units`, `query.of_units`, `query.unit`.
+- `brief`'s no-hit sentence over PATHS says `(0 of N files)`; over a store it
+  still says `(0 of N rows)`. `coverage PATHS --query` says `files` too.
+- Rollback: put the 6.2.1 `memorykit.py` back. The store is unchanged.
+
 # Updating memorykit in place (6.2.0 -> 6.2.1)
 
 No schema change and no migration: replace the engine file

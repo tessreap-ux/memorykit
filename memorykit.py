@@ -82,7 +82,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "6.2.1"
+VERSION = "6.2.2"
 SCHEMA_VERSION = 6
 
 # Provenance -> (entry type, default confidence). Agent-originated content
@@ -4515,7 +4515,7 @@ def cmd_watch_file(args):
     first = [f for f in files if f not in known and os.path.exists(f)]
     if first:  # 6.2: what this corpus cannot answer, once, before its first index
         units, nf = path_units(first)
-        coverage_notice(units, "watch-file", nf)
+        coverage_notice(units, "watch-file", nf, unit="file")
     for f in files:
         _set_reg(args.db, "v6_watch", f, cfg, "watch")
     res = v6_turn(args.db, "", render=False)
@@ -4906,7 +4906,8 @@ def cmd_capture_doc(args):
             print(f"ERROR: doc text is not UTF-8 ({e})", file=sys.stderr)
             return 2
         if not _doc_known(args.db, args.name):  # 6.2: first index of this doc
-            coverage_notice([(text, "doc:" + args.name, "")], f"doc {args.name}", 1)
+            coverage_notice([(text, "doc:" + args.name, "")], f"doc {args.name}", 1,
+                            unit="file")
         r = capture_doc(args.db, args.name, text, speaker=args.speaker,
                         provenance=args.provenance, source=args.source,
                         session=args.session, snapshot_every=args.snapshot_every,
@@ -5048,9 +5049,12 @@ def _proper_nouns(line, acc):
         acc.add(w.lower())
 
 
-def coverage_stats(units, query=""):
+def coverage_stats(units, query="", unit="row"):
     """units: [(text, origin, speaker)] where origin is a file / source name and
-    speaker an attributed speaker or "". Returns the coverage dict."""
+    speaker an attributed speaker or "". Returns the coverage dict.
+    unit (6.2.2) names what one unit is: "file" for PATHS (one unit per whole
+    file, no chunking), "row" for stored DB rows. It only changes wording and
+    adds the explicit `unit`/`units` JSON fields; every count is the same."""
     files, sources, speakers, nouns = set(), set(), set(), set()
     nbytes = rows = quoted = dates = lines = 0
     q = (query or "").strip()
@@ -5093,7 +5097,8 @@ def coverage_stats(units, query=""):
             q_rows += 1 if cc else 0
     out = {"files": len(files), "bytes": nbytes, "rows": rows, "lines": lines,
            "proper_nouns": len(nouns), "quoted_lines": quoted, "date_mentions": dates,
-           "speakers": len(speakers), "sources": len(sources)}
+           "speakers": len(speakers), "sources": len(sources),
+           "unit": unit, "units": rows}  # 6.2.2: rows kept for compatibility
     thin = []
     if not rows or not nbytes:
         thin.append("empty: nothing to recall")
@@ -5114,6 +5119,7 @@ def coverage_stats(units, query=""):
     if q:
         out["query"] = {"term": q, "exact": q_exact, "case_insensitive": q_ci,
                         "rows": q_rows, "of_rows": rows,
+                        "units": q_rows, "of_units": rows, "unit": unit,
                         "present": bool(q_ci),
                         "status": "present" if q_ci else "absent",
                         "verdict": "absent: the corpus never had it" if not q_ci else
@@ -5128,10 +5134,15 @@ def query_presence(query, c, ranked=None):
     brief's no-hit case (search ran and the term did not rank); None is
     coverage, which counts but does not rank."""
     q = c["query"]
+    # 6.2.2: name what was counted. Over PATHS a unit is a whole file, so say
+    # files; over a store they are stored rows (wording kept from 6.2.1 so
+    # brief --db prints exactly what it did).
+    noun = "files" if c.get("unit") == "file" else "rows"
     if not q["case_insensitive"]:
         return (f"{query!r} is absent from the corpus "
-                f"(0 of {c['rows']} rows); the corpus never had it")
-    found = f"{query!r} is in the corpus ({q['case_insensitive']} mentions in {q['rows']} rows)"
+                f"(0 of {c['rows']} {noun}); the corpus never had it")
+    found = (f"{query!r} is in the corpus ({q['case_insensitive']} mentions "
+             f"in {q['rows']} {noun})")
     if ranked is False:
         return found + " but did not rank; try `search` or other words"
     return found + "; if search misses it, ranking is the gap"
@@ -5145,15 +5156,24 @@ def _kb(n):
 def coverage_line(c, label=""):
     """The token-lean one-line (or two-line, with --query) human form."""
     pn = c["proper_nouns"]
-    s = (f"{label}{c['files']} file{'s' if c['files'] != 1 else ''}, {_kb(c['bytes'])}, "
-         f"{c['rows']} rows, {pn} proper noun{'s' if pn != 1 else ''}, "
+    pl = lambda n, w: f"{n} {w}{'s' if n != 1 else ''}"
+    if c.get("unit") == "file":
+        # 6.2.2: over PATHS one unit is one whole file (no chunks); say so
+        # instead of "N rows", which read as chunks.
+        counted = f"{pl(c['rows'], 'unit')} (1 per file)"
+        qin = "files"
+    else:
+        counted = pl(c["rows"], "stored row")
+        qin = "rows"
+    s = (f"{label}{pl(c['files'], 'file')}, {_kb(c['bytes'])}, "
+         f"{counted}, {pn} proper noun{'s' if pn != 1 else ''}, "
          f"{c['quoted_lines']} quoted lines, {c['date_mentions']} dates, "
          f"{c['speakers']} speakers, {c['sources']} sources; "
          + ("thin: " + "; ".join(c["thin"]) if c["thin"] else "ok"))
     if "query" in c:
         q = c["query"]
         s += (f"\nquery {q['term']!r}: {q['exact']} exact, {q['case_insensitive']} "
-              f"case-insensitive in {q['rows']} rows ({q['verdict']})"
+              f"case-insensitive in {q['rows']} {qin} ({q['verdict']})"
               f"\n{q['status']}: {q['message']}")
     return s
 
@@ -5230,13 +5250,13 @@ def text_units(texts, origin):
     return [(t, origin, "") for t in texts if t]
 
 
-def coverage_notice(units, label, nfiles=None):
+def coverage_notice(units, label, nfiles=None, unit="row"):
     """The automatic pre-index print: one stderr line, never stdout, so no
     caller that parses stdout changes. MEMORYKIT_COVERAGE=0 turns it off."""
     if not COVERAGE_AUTO or _REPLAYING:
         return None
     try:
-        c = coverage_stats(units)
+        c = coverage_stats(units, unit=unit)
         if nfiles is not None:
             c["files"] = nfiles
         print("memorykit coverage: " + coverage_line(c, f"{label}: "), file=sys.stderr)
@@ -5250,6 +5270,7 @@ def cmd_coverage(args):
     if args.paths:
         units, nfiles = path_units(args.paths)
         label = "files"
+        unit = "file"
     else:
         if not os.path.exists(args.db):
             print(f"no database at {args.db}", file=sys.stderr)
@@ -5263,7 +5284,8 @@ def cmd_coverage(args):
             db.close()
         nfiles = None
         label = "db"
-    c = coverage_stats(units, args.query or "")
+        unit = "row"
+    c = coverage_stats(units, args.query or "", unit=unit)
     if nfiles is not None:
         c["files"] = nfiles
     c["corpus"] = label
@@ -5309,10 +5331,29 @@ def _ref_for(r, file_cache):
     return f"{src}/{sess}#{short(r['id'])}" if sess else f"{src}#{short(r['id'])}"
 
 
-def brief(db_path, query, chars=BRIEF_CHARS, limit=BRIEF_LIMIT):
-    """Read-only ranked recall. Returns (lines, hint): lines are
-    "<ref> <text>" within `chars` in total; hint is a one-line coverage
-    hint when nothing qualified (lines == [])."""
+def _fit_brief(items, query, chars):
+    """Shared by both brief modes: items are (ref_fn, content, extra) in rank
+    order; returns [(line, ref, snip, extra)] whose lines fit in `chars` in
+    total (newline-joined). ref_fn is called lazily, one item at a time."""
+    out, used, seen = [], 0, set()
+    for ref_fn, content, extra in items:
+        ref = ref_fn()
+        room = chars - used - (1 if out else 0) - len(ref) - 1
+        if room < 24:
+            break
+        snip = snippet(content, query, min(room, 240))
+        if snip in seen:
+            continue
+        seen.add(snip)
+        line = f"{ref} {snip}"
+        if len(line) > chars - used - (1 if out else 0):
+            line = line[:chars - used - (1 if out else 0) - 1].rstrip() + "…"
+        out.append((line, ref, snip, extra))
+        used += len(line) + (1 if len(out) > 1 else 0)
+    return out
+
+
+def _brief_db(db_path, query, chars, limit):
     db = connect_ro(db_path)
     try:
         try:
@@ -5326,45 +5367,125 @@ def brief(db_path, query, chars=BRIEF_CHARS, limit=BRIEF_LIMIT):
             lexical = bool(qt & set(_tokens(body))) or query.lower() in body.lower()
             if not lexical and sm < BRIEF_MIN_COS:
                 continue
-            keep.append(r)
+            keep.append((r, score))
             if len(keep) >= limit:
                 break
-        lines, used, seen, cache = [], 0, set(), {}
-        for r in keep:
-            ref = _ref_for(r, cache)
-            room = chars - used - (1 if lines else 0) - len(ref) - 1
-            if room < 24:
-                break
-            snip = snippet(r["content"], query, min(room, 240))
-            if snip in seen:
-                continue
-            seen.add(snip)
-            line = f"{ref} {snip}"
-            if len(line) > chars - used - (1 if lines else 0):
-                line = line[:chars - used - (1 if lines else 0) - 1].rstrip() + "…"
-            lines.append(line)
-            used += len(line) + (1 if len(lines) > 1 else 0)
-        hint = ""
-        if not lines:
+        cache = {}
+        fit = _fit_brief((((lambda r=r: _ref_for(r, cache)), r["content"], (r, sc))
+                          for r, sc in keep), query, chars)
+        hits = [{"ref": ref, "text": snip, "id": short(x[0]["id"]),
+                 "score": round(x[1], 4), "line": ln}
+                for ln, ref, snip, x in fit]
+        c = None
+        if not hits:
             c = coverage_stats(db_units(db), query)
-            hint = "no hits: " + query_presence(query, c, ranked=False)
-        return lines, hint
+        return hits, c
     finally:
         db.close()
 
 
+def brief(db_path, query, chars=BRIEF_CHARS, limit=BRIEF_LIMIT):
+    """Read-only ranked recall. Returns (lines, hint): lines are
+    "<ref> <text>" within `chars` in total; hint is a one-line coverage
+    hint when nothing qualified (lines == [])."""
+    hits, c = _brief_db(db_path, query, chars, limit)
+    lines = [h["line"] for h in hits]
+    hint = "" if lines else "no hits: " + query_presence(query, c, ranked=False)
+    return lines, hint
+
+
+def _shown_path(path):
+    rel = os.path.relpath(path)
+    return rel if not rel.startswith("..") else path
+
+
+def brief_paths(paths, query, chars=BRIEF_CHARS, limit=BRIEF_LIMIT):
+    """6.2.2: brief over files and directories with no store at all. Same
+    discovery as `coverage PATHS` (path_units: a named file of any kind; under
+    a directory every .md/.txt/.markdown/.jsonl, recursive). Each non-empty
+    line is a candidate, ranked in-process by BM25 (keyword only: no model
+    load, no DB, no cache, nothing written). A line needs a query word to
+    count (a bare substring is "present but did not rank"). Refs are path:line.
+    Returns (hits, coverage, nfiles); coverage is set only when hits == []."""
+    units, nfiles = path_units(paths)
+    qt = _tokens(query)
+    cands, docs = [], []
+    for text, path, _ in units:
+        for n, ln in enumerate(text.splitlines(), 1):
+            if not ln.strip() or _looks_like_header(ln):
+                continue  # blank, or a kit provenance header (never shown)
+            toks = _tokens(ln)
+            if not set(qt) & set(toks):
+                continue  # as in --db keyword mode: a query word must match
+            cands.append((path, n, ln))
+            docs.append(toks)
+    hits = []
+    if cands:
+        lex, _ = _bm25(qt, docs)
+        order = sorted(range(len(cands)),
+                       key=lambda i: (-lex[i], cands[i][0], cands[i][1]))[:max(1, limit)]
+        fit = _fit_brief((((lambda i=i: f"{_shown_path(cands[i][0])}:{cands[i][1]}"),
+                           cands[i][2], i) for i in order), query, chars)
+        hits = [{"ref": ref, "path": cands[i][0], "lineno": cands[i][1], "text": snip,
+                 "score": round(lex[i], 4), "line": ln} for ln, ref, snip, i in fit]
+    c = None if hits else coverage_stats(units, query, unit="file")
+    if c is not None:
+        c["files"] = nfiles
+    return hits, c, nfiles
+
+
+def _db_flag_given(argv=None):
+    """True when --db was typed on the command line (not just the default)."""
+    return any(a == "--db" or a.startswith("--db=") for a in (argv or sys.argv[1:]))
+
+
 def cmd_brief(args):
-    if not os.path.exists(args.db):
-        print(f"no database at {args.db}", file=sys.stderr)
-        return 2
     if args.chars < 40:
         print("ERROR: --chars must be at least 40", file=sys.stderr)
         return 2
-    lines, hint = brief(args.db, args.query, args.chars, args.limit)
-    if lines:
-        print("\n".join(lines))
+    paths = list(getattr(args, "paths", None) or [])
+    if paths:
+        # 6.2.2 rule: PATHS and an explicit --db are two different corpora;
+        # refuse rather than guess. (MEMORYKIT_DB alone is only a default and
+        # is ignored when PATHS are given.)
+        if _db_flag_given():
+            print("ERROR: give PATHS or --db, not both (brief PATHS reads files "
+                  "with no store; brief with --db reads the store)", file=sys.stderr)
+            return 2
+        missing = [p for p in paths if not os.path.exists(_abs(p))]
+        if missing:
+            print("no such file or directory: " + ", ".join(missing), file=sys.stderr)
+            return 2
+        hits, c, nfiles = brief_paths(paths, args.query, args.chars, args.limit)
+        if not nfiles:
+            print("no input: no .md/.txt/.markdown/.jsonl files under "
+                  + ", ".join(paths), file=sys.stderr)
+            return 2
+        corpus = "files"
+    else:
+        if not os.path.exists(args.db):
+            print(f"no database at {args.db}", file=sys.stderr)
+            return 2
+        hits, c = _brief_db(args.db, args.query, args.chars, args.limit)
+        nfiles = None
+        corpus = "db"
+    rc = 0 if hits else 1
+    msg = "" if hits else "no hits: " + query_presence(args.query, c, ranked=False)
+    if getattr(args, "json", False):
+        out = {"query": args.query, "corpus": corpus, "exit": rc,
+               "hits": [{k: v for k, v in h.items() if k != "line"} for h in hits]}
+        if nfiles is not None:
+            out["files"] = nfiles
+        if not hits:
+            out["status"] = c["query"]["status"]
+            out["present"] = c["query"]["present"]
+            out["message"] = msg
+        print(json.dumps(out, ensure_ascii=False))
+        return rc
+    if hits:
+        print("\n".join(h["line"] for h in hits))
         return 0
-    print(hint)
+    print(msg)
     return 1
 
 
@@ -5745,10 +5866,14 @@ def main():
     p.set_defaults(fn=cmd_coverage)
 
     p = sub.add_parser("brief", help="6.2: read-only ranked source lines with refs, "
-                                     "one shell call, no attach/install needed")
+                                     "one shell call, no attach/install needed; "
+                                     "6.2.2: PATHS reads files with no store")
+    p.add_argument("paths", nargs="*", help="6.2.2: files or dirs to read instead of the "
+                                            "store (refs are path:line); not with --db")
     p.add_argument("--query", required=True)
     p.add_argument("--chars", type=int, default=BRIEF_CHARS, help="max output chars (400)")
     p.add_argument("--limit", type=int, default=BRIEF_LIMIT, help="max lines (8)")
+    p.add_argument("--json", action="store_true", help="6.2.2: {query, corpus, exit, hits, ...}")
     p.set_defaults(fn=cmd_brief)
 
     p = sub.add_parser("version")

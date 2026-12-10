@@ -84,6 +84,36 @@ No attach, no install, no injected or mounted file:
   (`MEMORYKIT_BRIEF_COS`), so an unknown name returns exit 1 instead of the
   nearest unrelated row.
 
+### No store at all (6.2.2): `brief PATHS`
+
+A host with nothing but files (a repo, a notes folder, an agent's memory dir)
+can still get a brief. No `init`, no DB, nothing written anywhere:
+
+    memorykit brief ./memory ./notes/MEMORY.md --query "where did Sienna move?" [--chars 400] [--limit 8] [--json]
+    # memory/people.md:14 - Sienna moved to Lisbon on 2026-03-14.
+    # notes/MEMORY.md:3 Sienna's lease starts in April.
+
+- PATHS are files or directories, discovered as `coverage PATHS` does: a named
+  file of any kind; under a directory every `.md` / `.txt` / `.markdown` /
+  `.jsonl`, recursively. Every non-empty line is a candidate, ranked in-process
+  by BM25 (keyword only; no model is loaded). A line needs a query word to rank.
+- Refs are `path:line`, relative to the working directory when the file is
+  under it, else absolute. `--chars` caps the whole output, as with a store.
+- Same exit codes as with a store (table below). Exit 2 also covers a path that
+  does not exist and a directory with no readable files.
+- PATHS or `--db`, not both: an explicit `--db` with PATHS exits 2.
+  `MEMORYKIT_DB` alone is a default and is ignored when PATHS are given. With
+  no PATHS, `brief` reads the store exactly as in 6.2.1.
+
+Shell hook for a no-store host:
+
+    out=$(memorykit brief "$MEMDIR" --query "$USER_MSG" --chars 400); rc=$?
+    case $rc in
+      0) printf 'Relevant notes:\n%s\n' "$out" ;;   # hits with path:line refs
+      1) : ;;                                         # nothing relevant ($out says absent vs unranked)
+      *) echo "memorykit: $out" >&2 ;;                # bad path / no input
+    esac
+
 This makes `brief` the zero-mount hook: the one thing every host can do.
 `attach` / `install --primary` (below) are optional, for hosts that inject a
 fixed list of files and want recall written into one of them. Capture still
@@ -91,28 +121,31 @@ needs a writer (`post-turn`, `watch-file`, `capture-doc`); `brief` only reads.
 
 ### Check the corpus first: `coverage`
 
-    memorykit --db PATH coverage [FILE|DIR ...] [--query TERM] [--json]
+    memorykit [--db PATH] coverage [FILE|DIR ...] [--query TERM] [--json]
 
 Read-only. Reports what a corpus CANNOT answer, not just what matched: file
-count, bytes, rows, distinct proper nouns (capitalized tokens that are not a
+count, bytes, units counted (over FILE/DIR one unit per whole file, no chunks;
+over the DB, stored rows), distinct proper nouns (capitalized tokens that are not a
 sentence start or a function word), quoted lines (quotes, `Name:` lines,
 "X said"; in a DB, verbatim user turns too), date mentions, speakers and
 sources, then a `thin:` verdict naming the gaps, e.g.
 
-    18 files, 120 KB, 412 rows, 1 proper noun, 0 quoted lines, 9 dates, 0 speakers, 18 sources; thin: 0 quoted lines: verbatim recall impossible; ...
+    18 files, 120 KB, 18 units (1 per file), 1 proper noun, 0 quoted lines, 9 dates, 0 speakers, 18 sources; thin: 0 quoted lines: verbatim recall impossible; ...
 
-With no paths it reads the DB's live rows. `--query Sienna` adds the exact and
+With no paths it reads the DB's live rows and says `N stored rows` (6.2.2;
+`--json` keeps `rows` and adds `unit` and `units`). `--query Sienna` adds the exact and
 case-insensitive counts and one `present:` / `absent:` line (the same wording as
 `brief`), so "the index can't find Sienna" and "the corpus never had Sienna" are
 told apart in one call.
 
-Exit codes (6.2.1), so a wrapper branches on `$?` instead of parsing text:
+Exit codes (6.2.1; `brief PATHS` 6.2.2), so a wrapper branches on `$?` instead of parsing text:
 
 | command | 0 | 1 | 2 |
 |---|---|---|---|
-| `coverage --query X` | X is in the corpus | X is absent (0 of N rows) | no database |
+| `coverage --query X` | X is in the corpus | X is absent (0 of N rows / files) | no database |
 | `coverage` (no `--query`) | report printed | no database | - |
-| `brief --query X` | hits printed | no hits (absent or unranked; one line says which) | no database / bad `--chars` |
+| `brief --query X` (store) | hits printed | no hits (absent or unranked; one line says which) | no database / bad `--chars` |
+| `brief PATHS --query X` (no store) | hits printed with `path:line` | no hits (same sentence, `0 of N files`) | a path does not exist / no readable files / PATHS with `--db` / bad `--chars` |
 
     if memorykit --db "$DB" coverage --query "$TERM" >/dev/null; then
         echo "in the corpus"; else [ $? -eq 1 ] && echo "absent"; fi

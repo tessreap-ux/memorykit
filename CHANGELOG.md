@@ -1,5 +1,42 @@
 # Changelog
 
+## 6.2.2
+
+Bug fixes, no schema change.
+
+- **`brief` now reads files and directories with no store**:
+  `brief [PATHS...] --query X [--chars 400] [--limit 8] [--json]`. 6.2 said
+  `brief` needs nothing mounted, but it only took `--db`, so a host with no
+  store got "unrecognized arguments" and exit 2. PATHS use the discovery
+  `coverage PATHS` already uses: a named file of any kind; under a directory,
+  every `.md` / `.txt` / `.markdown` / `.jsonl`, recursively. Each non-empty
+  line is a candidate, ranked in-process by BM25 (keyword only: no model load),
+  refs are `path:line` (relative to the working directory when inside it, else
+  absolute). Nothing is written: no DB, no cache, no file of any kind.
+- Exit codes match `brief --db` and `coverage --query`: 0 hits; 1 no hits, with
+  the shared absent / present-but-unranked sentence; 2 a path that does not
+  exist, no readable input under the PATHS, PATHS given together with an
+  explicit `--db` (two corpora: refused rather than guessed), or `--chars` < 40.
+  `MEMORYKIT_DB` on its own is only a default and is ignored when PATHS are given.
+- `brief --json` (both modes): `{query, corpus: "files"|"db", exit, hits:[...]}`,
+  plus `files` for PATHS, and `status` / `present` / `message` with no hits.
+  Path hits carry `ref`, `path`, `lineno`, `text`, `score`; DB hits `ref`,
+  `text`, `id`, `score`.
+- `brief --db` (or the default store) prints exactly what 6.2.1 printed.
+- **`coverage` says what it counted.** Over PATHS it counts one unit per whole
+  file (no chunking) but printed `N rows`, which read as chunks. Path mode now
+  prints `24 files, ..., 24 units (1 per file)` and `in K files` / `0 of N
+  files` in the query lines; `--db` mode prints `N stored rows`. The automatic
+  stderr notice before `watch-file` / `capture-doc` uses the same wording.
+  `--json` keeps every 6.2.1 field (`rows`, `files`, `query.rows`,
+  `query.of_rows`) and adds `unit` (`"file"` / `"row"`), `units`, and
+  `query.units` / `query.of_units` / `query.unit`. `brief`'s no-hit sentence
+  says `files` over PATHS and keeps `rows` over a store.
+- Tests: new test_v622.py (directory hits, absent and unranked terms, missing
+  path, single file, `--chars` cap, `path:line` refs, `--json`, no files
+  created, `brief --db` identical to 6.2.1, coverage wording and counts).
+  Example names in older tests and the README are now placeholders.
+
 ## 6.2.1
 
 Bug fix: `coverage --query` exit codes. In 6.2.0, `coverage --query X` exited 0
