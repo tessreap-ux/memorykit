@@ -175,3 +175,7 @@ status notices (`MEMORYKIT_RULE_TILT=1 MEMORYKIT_STANDING_TILT=1
 MEMORYKIT_CHATTER_TILT=1` restores 6.5.0 ranking). Entity and constraint
 records in the log are ignored by 6.5.0's `reindex`, so rolling back loses
 only those marks, never rows.
+
+## 6.6.0 -> 6.6.1
+
+Replace `memorykit.py`; no migration.

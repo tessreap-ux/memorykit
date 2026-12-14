@@ -82,7 +82,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "6.6.0"
+VERSION = "6.6.1"
 SCHEMA_VERSION = 6
 
 # Provenance -> (entry type, default confidence). Agent-originated content
@@ -1575,15 +1575,18 @@ def snippet(text, query, width, qvec=None):
 
 
 def search_lines(db, query, limit, chars=SNIPPET_CHARS, budget=0, source="",
-                 verbose=False, skip_ids=()):
+                 verbose=False, skip_ids=(), only_constraints=False):
     """Ranked hits as terse lines within an approximate token budget
     (4 chars a token). Bumps access stats for what it shows."""
     _LAST_RECALL.clear()
-    hits = search_rows(db, query, limit + len(skip_ids), source)
-    hits = expand_hits(db, hits, limit + len(skip_ids), source=source)  # 6.5
+    if only_constraints:  # 6.6.1: the constraint slot alone (pre-turn with prefer_source)
+        hits = []
+    else:
+        hits = search_rows(db, query, limit + len(skip_ids), source)
+        hits = expand_hits(db, hits, limit + len(skip_ids), source=source)  # 6.5
     # 6.6: constraints whose scope the query overlaps go first, tagged, and
     # are shown even when the budget is tight (at most CONSTRAINT_MAX).
-    cons = [] if source else [c for c in constraint_rows(db, query)
+    cons = [] if (source and not only_constraints) else [c for c in constraint_rows(db, query)
                               if c[0]["id"] not in skip_ids][:max(0, CONSTRAINT_MAX)]
     tags = {c[0]["id"]: (c[3], c[4]) for c in cons}
     if cons:
@@ -3106,13 +3109,23 @@ def cmd_tail(args):
 def _pre_turn_search(db_path, query, budget, prefer_source, limit, chars):
     db = connect(db_path)
     lines, ids = [], []
+    cons = []
     if prefer_source:
-        l1, i1 = search_lines(db, query, 2, chars, budget * 2 // 5, prefer_source)
-        lines, ids = l1, i1
+        # 6.6.1: constraints lead even ahead of the preferred speaker's slots,
+        # so a constraint from that speaker is still shown first and tagged
+        lines, ids = search_lines(db, query, max(0, min(limit, CONSTRAINT_MAX)), chars,
+                                  budget, "", only_constraints=True)
+        cons = list(_LAST_RECALL.get("constraints", []))
+        l1, i1 = search_lines(db, query, min(2, max(0, limit - len(lines))), chars,
+                              budget * 2 // 5, prefer_source, skip_ids=tuple(ids))
+        lines, ids = lines + l1, ids + i1
     used = sum(len(x) // 4 + 1 for x in lines)
     l2, i2 = search_lines(db, query, max(0, limit - len(lines)), chars,
                           max(1, budget - used), "", skip_ids=tuple(ids))
     db.close()
+    if cons:
+        _LAST_RECALL["constraints"] = cons + [c for c in _LAST_RECALL.get("constraints", [])
+                                              if c not in cons]
     _qlog(db_path, "pre-turn", query, list(ids) + list(i2))  # 6.6
     return "\n".join(lines + l2)
 

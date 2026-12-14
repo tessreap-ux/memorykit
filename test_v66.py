@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""memorykit 6.6.0: entities, constraints, rule-over-chatter ranking, query log.
+"""memorykit 6.6.0 / 6.6.1: entities, constraints, rule-over-chatter ranking, query log.
 
 1. `entity`: names with aliases and links; recall expands a query that names
    one entity to rows naming the entities linked to it.
@@ -258,6 +258,34 @@ def t_constraint_without_entities():
     check("plain-phrase scope: absent for a query outside it", r[:10] not in ids_of(out), out)
 
 
+def t_prefer_source():
+    """6.6.1: with --prefer-source, a constraint from that speaker still leads,
+    tagged, ahead of the speaker's other rows (pre-turn used to spend the
+    speaker's two slots first and show the constraint there untagged)."""
+    db = store()
+    for t in CHATTER:
+        cap(db, t)
+    cap(db, "Apply: Production Operator at Brindle Works, Larkfield, day shift.", "user",
+        "--source", "dana")
+    cap(db, "Apply: Machine Operator at Brindle Works in Larkfield, $24 an hour.", "user",
+        "--source", "dana")
+    r = cap(db, RULE_USER, "user", "--source", "dana")
+    run("--db", db, "entity", "add", "Larkfield Plant campus", "--alias", "Larkfield campus")
+    run("--db", db, "entity", "add", "Brindle Works", "--link", "Larkfield Plant campus")
+    run("--db", db, "constraint", r, "--scope", "Larkfield Plant campus")
+    rc, out, _ = run("--db", db, "pre-turn", "--query", Q_PRE, "--prefer-source", "dana",
+                     "--no-tail", "--no-attach")
+    first = out.strip().splitlines()[0] if out.strip() else ""
+    check(f"pre-turn --prefer-source: the speaker's constraint leads, tagged [{MODE}]",
+          first.startswith(r[:10]) and "[constraint" in first, out)
+    check("pre-turn --prefer-source: the speaker's other rows still follow",
+          sum(1 for ln in out.splitlines() if "@dana" in ln) >= 2, out)
+    log = os.path.join(os.path.dirname(db), "query-log.jsonl")
+    rec = [json.loads(x) for x in open(log)][-1]
+    check("query log keeps the constraint pre-turn surfaced with --prefer-source",
+          rec["cmd"] == "pre-turn" and rec.get("constraints") == [r[:10]], rec)
+
+
 def t_rule_over_chatter():
     """Without any marking: a user's standing rule outranks notices that
     share the topic (tilts only, never a gate)."""
@@ -356,9 +384,9 @@ def t_legacy():
 def t_meta():
     rc, out, _ = run("version")
     v = tuple(int(x) for x in out.strip().split("."))
-    check("version 6.6.0 or later", v >= (6, 6, 0), out)
+    check("version 6.6.1 or later", v >= (6, 6, 1), out)
     ch = open(os.path.join(HERE, "CHANGELOG.md")).read()
-    check("CHANGELOG has a 6.6.0 entry", "## 6.6.0" in ch)
+    check("CHANGELOG has 6.6.0 and 6.6.1 entries", "## 6.6.0" in ch and "## 6.6.1" in ch)
     for c in ("entity", "constraint", "query-log"):
         rc, out, _ = run(c, "--help")
         check(f"{c} --help works", rc == 0 and "usage" in out)
@@ -366,7 +394,7 @@ def t_meta():
 
 def main():
     t0 = time.time()
-    for t in (t_entities, t_constraints, t_constraint_without_entities, t_rule_over_chatter,
+    for t in (t_entities, t_constraints, t_constraint_without_entities, t_prefer_source, t_rule_over_chatter,
               t_query_log, t_hook_logs, t_coverage, t_legacy, t_meta):
         try:
             t()

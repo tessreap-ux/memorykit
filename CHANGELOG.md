@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.6.1
+
+Bug fix. `pre-turn --prefer-source NAME` (and hosts that call `pre_turn` with
+a preferred speaker) spent that speaker's two reserved slots before the
+constraint slot, so a constraint from that same speaker showed up untagged in
+the speaker slots, and other rows could land ahead of the remaining
+constraints. Constraints now lead first in every pre-turn, tagged, and the
+preferred speaker's slots follow; the query log records them. No other
+change; replace `memorykit.py`.
+
 ## 6.6.0
 
 A standing rule could sit in the store and still lose to status chatter. A
