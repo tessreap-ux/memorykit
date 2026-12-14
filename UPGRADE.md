@@ -163,3 +163,15 @@ Replace `memorykit.py`; no migration. If a script reads `tail --ack` output, `"a
 ## 5.0.7 -> 5.0.8
 
 Replace `memorykit.py`; no migration. `writer_lock` now also serializes threads within one process, not just processes.
+
+## 6.5.0 -> 6.6.0
+
+Replace `memorykit.py`; no schema change, no migration. Nothing changes in
+recall until you add entities or mark constraints, except two things you
+may notice: `search` and `pre-turn` now append to `query-log.jsonl` next to
+the database (`MEMORYKIT_QUERY_LOG=off` to stop it, or a path to move it),
+and ranking tilts slightly toward a user's standing rules and away from
+status notices (`MEMORYKIT_RULE_TILT=1 MEMORYKIT_STANDING_TILT=1
+MEMORYKIT_CHATTER_TILT=1` restores 6.5.0 ranking). Entity and constraint
+records in the log are ignored by 6.5.0's `reindex`, so rolling back loses
+only those marks, never rows.

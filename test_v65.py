@@ -547,7 +547,8 @@ def t_adapters():
 
 def t_meta():
     rc, out, _ = run("version")
-    check("version 6.5.0", out.strip() == "6.5.0", out)
+    v = tuple(int(x) for x in out.strip().split("."))
+    check("version 6.5.0 or later", v >= (6, 5, 0), out)
     ch = open(os.path.join(HERE, "CHANGELOG.md")).read()
     check("CHANGELOG has a 6.5.0 entry", "## 6.5.0" in ch)
     rd = open(os.path.join(HERE, "README.md")).read()

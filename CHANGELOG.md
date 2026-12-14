@@ -1,5 +1,82 @@
 # Changelog
 
+## 6.6.0
+
+A standing rule could sit in the store and still lose to status chatter. A
+user said "skip jobs on that campus"; weeks later a listing named only the
+employer and the town, nothing tied the employer to the campus, and notices
+about the employer outranked the rule. 6.6.0 adds the missing pieces. No
+schema change and no migration: replace `memorykit.py`.
+
+**Entities (`entity`).**
+- A small registry of names (an employer, a street address, a site, a parent
+  company), each with aliases and undirected links:
+  `entity add NAME [--alias A]... [--link OTHER]... [--kind K] [--note N]`,
+  `entity link A B`, `entity unlink A B`, `entity unalias NAME --alias A`,
+  `entity rm NAME`, `entity list [--json]`, `entity show NAME`,
+  `entity expand --query TEXT [--json]`. A `--link` target is created if new.
+- Names match as whole word sequences, case-insensitive, and `&` reads as
+  `and`, so "H&T", "H & T" and "H and T" are one name.
+- Recall expands a query that names an entity to the entities linked to it,
+  up to `MEMORYKIT_ENTITY_HOPS` (default 2) hops. Rows naming a matched entity
+  get a bonus (`MEMORYKIT_ENTITY_DIRECT`, 0.35 of the top relevance); rows
+  naming only a linked entity join the candidates at a damped relevance
+  (`MEMORYKIT_ENTITY_LINKED`, 0.4 of the top).
+- Stored in `memorykit_state`; every change is a logged `entity` record that
+  `reindex` replays. `relate` still links rows to rows; entities are names,
+  not rows, so they get their own registry instead of overloading edges.
+
+**Constraints (`constraint`).**
+- `constraint ID [--scope S]... [--expires DATE|ISO] [--note N] [--pin]`
+  marks an existing row as a standing user rule. A scope entry is an entity
+  name (the rule then covers every entity linked to it) or a plain phrase.
+  `--scope` adds to an existing scope (`--replace-scope` replaces it). A bare
+  date expires at the end of that day in local time (`MEMORYKIT_TZ`, an IANA
+  name, or the system zone). `constraint ID --clear` ends it (the row stays);
+  `constraint --list [--json]` shows them all.
+- Recall: `search`, `pre-turn` (so `hook pre`) and `brief` put every
+  constraint whose scope the query overlaps FIRST, tagged
+  `[constraint until YYYY-MM-DD; scope: ...]`, even when the token budget is
+  tight (at most `MEMORYKIT_CONSTRAINT_MAX`, default 3). Overlap means: a scope
+  entity is matched by the query directly or through a link, a plain scope
+  phrase appears in the query, or the constraint's own text names an entity
+  the query matches.
+- Expiry never drops a rule silently. Past it, the constraint is still shown,
+  tagged `[constraint STALE since YYYY-MM-DD: confirm it still holds]`, and
+  `health` adds a note (never a problem, exit code unchanged) and counts
+  `constraints: {active, stale}` and `entities`.
+- Held like a pin: never gc'd, deduped, merged into another row, distilled,
+  wiped, auto-superseded or quarantined. An explicit `supersede` carries the
+  constraint to the correction (logged), as it already did for pins.
+- Logged as `constraint` / `unconstraint` records; `reindex` replays them.
+
+**Ranking: rules over chatter.**
+- A constraint that is actually relevant (a lexical hit, cosine >=
+  `MEMORYKIT_CONSTRAINT_COS` 0.62, or an entity match) scores x2
+  (`MEMORYKIT_CONSTRAINT_BOOST`); a stray low cosine earns nothing.
+- `rule` rows x1.3 (`MEMORYKIT_RULE_TILT`); a user's own standing wording
+  ("skip", "take it off the list", "until X decides", or the decision
+  markers) x1.15 (`MEMORYKIT_STANDING_TILT`); status chatter (message
+  notices, interview invitations, application receipts, mail headers) x0.9
+  (`MEMORYKIT_CHATTER_TILT`). Tilts only: relevance still decides.
+
+**Query log (`query-log`).**
+- Every `search` and `pre-turn` (and `hook pre`) query is appended to
+  `query-log.jsonl` next to the database: `{at, cmd, query, ids,
+  constraints, entities}`. `MEMORYKIT_QUERY_LOG=/path` moves it, `=off`
+  turns it off; it rotates to `.1` past `MEMORYKIT_QUERY_LOG_MAX` (5 MB).
+  `brief` stays strictly read-only and logs only when `MEMORYKIT_QUERY_LOG`
+  names a file. A failed write never costs the call its recall.
+- `query-log [--tail N] [--grep TEXT] [--id ID] [--json]` reads it back.
+
+**Coverage.** `coverage --query X` (since 6.2.1: exit 0 present, 1 absent,
+2 no database) is unchanged; 6.6.0 adds it to the regression suite.
+
+**Tests.** New `test_v66.py` (entities, constraints, stale expiry, held
+rows, supersede carry, reindex rebuild, rule-over-chatter, query log, hook
+logging, coverage exit codes, a 6.5.0 store). Every older suite passes in
+both modes.
+
 ## 6.5.0
 
 Two gaps closed: the store had an edge table but nothing filled it, and recall

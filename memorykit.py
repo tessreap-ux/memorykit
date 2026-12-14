@@ -82,7 +82,7 @@ MODEL = os.environ.get("MEMORYKIT_MODEL", "BAAI/bge-small-en-v1.5")
 MODEL_DIR = os.environ.get("MEMORYKIT_MODEL_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "memorykit", "models")
-VERSION = "6.5.0"
+VERSION = "6.6.0"
 SCHEMA_VERSION = 6
 
 # Provenance -> (entry type, default confidence). Agent-originated content
@@ -553,7 +553,7 @@ def is_pinned(row):
 def is_keeper(row):
     """v6: rows automation must never retire: pinned rows and mirrored host
     lines (a trimmed line has nowhere else to live)."""
-    return is_pinned(row) or _col(row, "project") in (MIRROR_PROJECT, DOC_PROJECT)
+    return is_held(row) or _col(row, "project") in (MIRROR_PROJECT, DOC_PROJECT)
 
 
 def is_exempt(row, md):
@@ -582,10 +582,12 @@ def tombstone(db, eid, reason, cascade=False, at=None):
         db.execute("UPDATE memory_item SET metadata=? WHERE id=?",
                    (json.dumps(md), eid))
         return
-    if is_pinned(row) and not str(reason).startswith(("superseded by", "supersession key")):
+    if is_held(row) and not str(reason).startswith(("superseded by", "supersession key")):
         # v6: a pin holds against gc, dedup, merge and quarantine. Only an
         # explicit correction (supersede) retires it, and the pin moves on.
-        print(f"memorykit: held pinned {short(eid)} ({reason}); unpin first",
+        print(f"memorykit: held {'pinned' if is_pinned(row) else 'constraint'} "
+              f"{short(eid)} ({reason}); "
+              f"{'unpin' if is_pinned(row) else 'constraint --clear'} first",
               file=sys.stderr)
         return
     at = at or now_iso()
@@ -897,6 +899,545 @@ def _source_of(r):
         return ""
 
 
+# ------------------------------------------------- 6.6: entities, constraints, query log
+#
+# Entities. A small registry of names (an employer, a street address, a site,
+# a parent company), each with aliases and undirected links to other entities.
+# It lives in memorykit_state and every change is logged as an `entity`
+# record, so `reindex` rebuilds it. A query that names an entity (its name or
+# any alias, matched as a whole word sequence; "&" reads as "and", so
+# "H&T" == "H & T" == "H and T") is expanded to the entities linked to it, up
+# to ENTITY_HOPS hops. Rows naming a matched entity get a bonus; rows naming
+# only a linked one join the candidates, damped below the direct hits.
+#
+# Constraints. A standing user rule ("skip jobs on that campus until ...") is
+# a row marked `constraint`: metadata plus a logged `constraint` record, so it
+# survives reindex. It carries a scope (entity names or plain phrases), an
+# optional expiry and a note. A constraint is held like a pin (never gc'd,
+# deduped, merged into another row, distilled, auto-superseded or quarantined;
+# an explicit `supersede` carries it to the correction). It outranks status
+# chatter in ranking, and search / pre-turn / brief always show it FIRST when
+# the query overlaps its scope, an entity linked to its scope, or an entity
+# its own text names. Past its expiry it is still shown, tagged STALE, so the
+# reader confirms it with the user; nothing drops it silently.
+#
+# Query log. Every `search` and `pre-turn` query (and `hook pre`, which runs
+# pre-turn) is appended to a JSONL file with the ids it returned, the
+# constraints it surfaced and the entities it matched, so a miss can be traced
+# afterwards. `brief` stays strictly read-only and logs only when
+# MEMORYKIT_QUERY_LOG names a file. `query-log` reads it back.
+
+ENTITY_HOPS = int(os.environ.get("MEMORYKIT_ENTITY_HOPS", "2"))
+ENTITY_DIRECT = float(os.environ.get("MEMORYKIT_ENTITY_DIRECT", "0.35"))
+ENTITY_LINKED = float(os.environ.get("MEMORYKIT_ENTITY_LINKED", "0.4"))
+CONSTRAINT_BOOST = float(os.environ.get("MEMORYKIT_CONSTRAINT_BOOST", "2.0"))
+CONSTRAINT_MAX = int(os.environ.get("MEMORYKIT_CONSTRAINT_MAX", "3"))
+CONSTRAINT_MIN_COS = float(os.environ.get("MEMORYKIT_CONSTRAINT_COS", "0.62"))
+RULE_TILT = float(os.environ.get("MEMORYKIT_RULE_TILT", "1.3"))
+STANDING_TILT = float(os.environ.get("MEMORYKIT_STANDING_TILT", "1.15"))
+CHATTER_TILT = float(os.environ.get("MEMORYKIT_CHATTER_TILT", "0.9"))
+QUERY_LOG_MAX = int(os.environ.get("MEMORYKIT_QUERY_LOG_MAX", str(5 * 1024 * 1024)))
+
+# A user's own standing wording ("skip", "take it off the list", "until X
+# decides"), on top of DECISION_RE. Tilts user-said rows up a little.
+STANDING_RE = re.compile(
+    r"\b(skip|avoid|exclude|rule (?:it |them )?out|off the list|take (?:it|them) off"
+    r"|don'?t (?:apply|send|book|use|ever)|do not (?:apply|send|book|use)"
+    r"|until .{0,60}\bdecid)", re.I)
+# Status chatter: notices about a thing rather than rules about it.
+CHATTER_RE = re.compile(
+    r"(sent you a (?:new )?message|new message on indeed|invited you to (?:schedule|apply)"
+    r"|application (?:was )?(?:received|viewed|submitted)|thanks? (?:you )?for "
+    r"(?:applying|your application|your interest)|^\s*(?:to|from|subject|cc):\s"
+    r"|\bunsubscribe\b|email doesn't show|\bnotification\b|\bnew job alert\b)", re.I | re.M)
+
+_LAST_RECALL = {}  # what the last search_lines surfaced, for the query log
+
+
+def _ent_words(text):
+    return re.findall(r"[a-z0-9]+", (text or "").lower().replace("&", " and "))
+
+
+def _ent_key(name):
+    return " ".join(_ent_words(name))
+
+
+def entity_registry(db, readonly=False):
+    if readonly:
+        try:
+            r = db.execute("SELECT value FROM memorykit_state WHERE key='entities'").fetchone()
+            return json.loads(r[0]) if r else {}
+        except (sqlite3.OperationalError, ValueError, TypeError):
+            return {}
+    return state_get(db, "entities", {}) or {}
+
+
+def _ent_phrases(reg, key):
+    e = reg.get(key) or {}
+    out = [key] + [_ent_key(a) for a in e.get("aliases", [])]
+    return [p for p in dict.fromkeys(out) if p]
+
+
+def _ent_resolve(reg, name):
+    """The registry key a name or alias refers to, or None."""
+    k = _ent_key(name)
+    if k in reg:
+        return k
+    for key, e in reg.items():
+        if k in (_ent_key(a) for a in e.get("aliases", [])):
+            return key
+    return None
+
+
+def _padded(words):
+    return " " + " ".join(words) + " "
+
+
+def entity_match(reg, text, hops=None):
+    """{key: hop}: entities the text names (hop 0) and the entities linked to
+    them, breadth first, up to `hops` hops."""
+    if not reg:
+        return {}
+    hops = ENTITY_HOPS if hops is None else hops
+    w = _padded(_ent_words(text))
+    found = {k: 0 for k in reg if any(f" {p} " in w for p in _ent_phrases(reg, k))}
+    frontier = list(found)
+    for hop in range(1, hops + 1):
+        nxt = []
+        for k in frontier:
+            for m in (reg.get(k) or {}).get("links", []):
+                if m in reg and m not in found:
+                    found[m] = hop
+                    nxt.append(m)
+        frontier = nxt
+    return found
+
+
+def _entity_apply(db, rec):
+    """Apply one logged `entity` record to the registry (also used by reindex)."""
+    reg = entity_registry(db)
+    act = rec.get("action")
+
+    def ensure(name):
+        k = _ent_resolve(reg, name) or _ent_key(name)
+        if not k:
+            raise ValueError(f"entity name {name!r} has no letters or digits")
+        reg.setdefault(k, {"name": name.strip(), "aliases": [], "links": [], "kind": ""})
+        return k
+
+    if act == "add":
+        k = ensure(rec["name"])
+        e = reg[k]
+        for a in rec.get("aliases", []) or []:
+            if _ent_key(a) and _ent_key(a) != k and a not in e["aliases"]:
+                e["aliases"].append(a.strip())
+        if rec.get("kind"):
+            e["kind"] = rec["kind"]
+        if rec.get("note"):
+            e["note"] = rec["note"]
+        for other in rec.get("links", []) or []:
+            o = ensure(other)
+            if o != k:
+                if o not in e["links"]:
+                    e["links"].append(o)
+                if k not in reg[o]["links"]:
+                    reg[o]["links"].append(k)
+    elif act in ("link", "unlink"):
+        a = ensure(rec["a"]) if act == "link" else _ent_resolve(reg, rec["a"])
+        b = ensure(rec["b"]) if act == "link" else _ent_resolve(reg, rec["b"])
+        if not a or not b or a == b:
+            raise ValueError("unlink needs two different known entities" if act == "unlink"
+                             else "an entity cannot link to itself")
+        for x, y in ((a, b), (b, a)):
+            ls = reg[x]["links"]
+            if act == "link" and y not in ls:
+                ls.append(y)
+            elif act == "unlink" and y in ls:
+                ls.remove(y)
+    elif act == "unalias":
+        k = _ent_resolve(reg, rec["name"])
+        if not k:
+            raise ValueError(f"no entity {rec['name']!r}")
+        drop = {_ent_key(a) for a in rec.get("aliases", [])}
+        reg[k]["aliases"] = [a for a in reg[k]["aliases"] if _ent_key(a) not in drop]
+    elif act == "rm":
+        k = _ent_resolve(reg, rec["name"])
+        if not k:
+            raise ValueError(f"no entity {rec['name']!r}")
+        reg.pop(k)
+        for e in reg.values():
+            if k in e["links"]:
+                e["links"].remove(k)
+    else:
+        raise ValueError(f"unknown entity action {act!r}")
+    state_set(db, "entities", reg)
+    return reg
+
+
+def cmd_entity(args):
+    db = connect(args.db)
+    try:
+        reg = entity_registry(db)
+        act = args.action
+        names = args.names or []
+        if act == "list":
+            if args.json:
+                print(json.dumps(reg, ensure_ascii=False))
+            elif not reg:
+                print("(no entities)")
+            else:
+                for k in sorted(reg):
+                    e = reg[k]
+                    links = ", ".join(reg[m]["name"] for m in e["links"] if m in reg)
+                    print(f"{e['name']}" + (f" [{e['kind']}]" if e.get("kind") else "")
+                          + (f" aka {'; '.join(e['aliases'])}" if e["aliases"] else "")
+                          + (f" <-> {links}" if links else ""))
+            return 0
+        if act in ("show", "expand"):
+            text = args.query if act == "expand" else (names[0] if names else "")
+            if act == "show":
+                k = _ent_resolve(reg, text)
+                if not k:
+                    print(f"no entity {text!r}", file=sys.stderr)
+                    return 1
+                hit = {k: 0}
+                frontier = [k]
+                for hop in range(1, ENTITY_HOPS + 1):
+                    nxt = []
+                    for x in frontier:
+                        for m in reg[x]["links"]:
+                            if m in reg and m not in hit:
+                                hit[m] = hop
+                                nxt.append(m)
+                    frontier = nxt
+            else:
+                if not (text or "").strip():
+                    print("ERROR: expand needs --query", file=sys.stderr)
+                    return 2
+                hit = entity_match(reg, text)
+            if args.json:
+                print(json.dumps({reg[k]["name"]: h for k, h in hit.items()}, ensure_ascii=False))
+            elif not hit:
+                print("(no entity named)")
+            else:
+                for k, h in sorted(hit.items(), key=lambda x: (x[1], x[0])):
+                    print(f"hop {h}: {reg[k]['name']}"
+                          + (f" (aka {'; '.join(reg[k]['aliases'])})" if reg[k]["aliases"] else ""))
+            return 0
+        at = getattr(args, "force_at", None) or now_iso()
+        if act == "add":
+            if len(names) != 1:
+                print("ERROR: entity add NAME [--alias A]... [--link OTHER]...", file=sys.stderr)
+                return 2
+            rec = {"op": "entity", "action": "add", "name": names[0],
+                   "aliases": args.alias or [], "links": args.link or [],
+                   "kind": args.kind or "", "at": at}
+            if args.note:
+                rec["note"] = args.note
+        elif act in ("link", "unlink"):
+            if len(names) != 2:
+                print(f"ERROR: entity {act} A B", file=sys.stderr)
+                return 2
+            rec = {"op": "entity", "action": act, "a": names[0], "b": names[1], "at": at}
+        elif act == "unalias":
+            if len(names) != 1 or not args.alias:
+                print("ERROR: entity unalias NAME --alias A", file=sys.stderr)
+                return 2
+            rec = {"op": "entity", "action": "unalias", "name": names[0],
+                   "aliases": args.alias, "at": at}
+        elif act == "rm":
+            if len(names) != 1:
+                print("ERROR: entity rm NAME", file=sys.stderr)
+                return 2
+            rec = {"op": "entity", "action": "rm", "name": names[0], "at": at}
+        else:
+            print(f"ERROR: unknown action {act}", file=sys.stderr)
+            return 2
+        try:
+            reg = _entity_apply(db, rec)
+        except ValueError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
+        db.commit()
+    finally:
+        db.close()
+    shown = {k: v for k, v in rec.items() if k not in ("op", "at", "action")}
+    log_md(args.db, rec, f"entity {act} " + json.dumps(shown, ensure_ascii=False))
+    if act == "add":
+        k = _ent_resolve(reg, names[0])
+        e = reg[k]
+        print(f"entity {e['name']}: {len(e['aliases'])} alias(es), "
+              f"{len(e['links'])} link(s)")
+    else:
+        print(f"entity {act} ok")
+    return 0
+
+
+# ---- constraints
+
+def is_constraint(row):
+    md = _col(row, "metadata")
+    if not md:
+        return False
+    try:
+        md = json.loads(md) if isinstance(md, str) else md
+    except (ValueError, TypeError):
+        return False
+    return isinstance(md, dict) and bool(md.get("constraint"))
+
+
+def is_held(row):
+    """A pin or a constraint: automation never retires either."""
+    return is_pinned(row) or is_constraint(row)
+
+
+def _parse_expiry(s):
+    """'' -> ''. A bare date means the END of that day in local time
+    (MEMORYKIT_TZ, an IANA name, else the system zone). A datetime without an
+    offset is local time. Returns ISO 8601 with an offset."""
+    s = (s or "").strip()
+    if not s:
+        return ""
+    tzname = os.environ.get("MEMORYKIT_TZ", "")
+    tz = None
+    if tzname:
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo(tzname)
+        except Exception:
+            raise ValueError(f"unknown MEMORYKIT_TZ {tzname!r}")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        dt = datetime.datetime.strptime(s, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+    else:
+        try:
+            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError(f"--expires wants YYYY-MM-DD or an ISO datetime, not {s!r}")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz) if tz else dt.astimezone()
+    return dt.isoformat()
+
+
+def constraint_status(c, now=None):
+    """(stale, tag) for a constraint dict."""
+    exp = (c or {}).get("expires_at") or ""
+    if not exp:
+        return False, "[constraint]"
+    try:
+        dt = datetime.datetime.fromisoformat(exp)
+    except ValueError:
+        return False, "[constraint]"
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    if now > dt:
+        return True, f"[constraint STALE since {exp[:10]}: confirm it still holds]"
+    return False, f"[constraint until {exp[:10]}]"
+
+
+def _constraint_rows(db):
+    try:
+        return db.execute(
+            "SELECT * FROM memory_item WHERE status != 'rejected' AND superseded_by IS NULL "
+            "AND metadata LIKE '%\"constraint\"%'").fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def constraint_rows(db, query, readonly=False, now=None):
+    """Live constraints whose scope overlaps `query`, in order: active before
+    stale, then newest. Returns [(row, constraint dict, stale, tag, why)].
+    Overlap: a scope entry names an entity the query matches (directly or by
+    link), a plain scope phrase appears in the query, or the constraint's own
+    text names an entity the query matches."""
+    rows = _constraint_rows(db)
+    if not rows or not (query or "").strip():
+        return []
+    reg = entity_registry(db, readonly)
+    hit = entity_match(reg, query)
+    qw = _padded(_ent_words(query))
+    out = []
+    for r in rows:
+        c = _md_of(r).get("constraint")
+        if not isinstance(c, dict):
+            continue
+        why = ""
+        for s in c.get("scope", []) or []:
+            k = _ent_resolve(reg, s)
+            if k and k in hit:
+                why = reg[k]["name"]
+                break
+            if not k and _ent_key(s) and f" {_ent_key(s)} " in qw:
+                why = s
+                break
+        if not why and hit:
+            bw = _padded(_ent_words(_body(r["content"])))
+            for k in hit:
+                if any(f" {p} " in bw for p in _ent_phrases(reg, k)):
+                    why = reg[k]["name"]
+                    break
+        if why:
+            stale, tag = constraint_status(c, now)
+            out.append((r, c, stale, tag, why))
+    out.sort(key=lambda x: (x[2], x[0]["learned_at"]))  # active first, then oldest
+    return out
+
+
+def _constraint_apply(db, rec, on=True):
+    r = db.execute("SELECT metadata FROM memory_item WHERE id=?", (rec["id"],)).fetchone()
+    if not r:
+        raise ValueError(f"no entry {rec['id']}")
+    md = json.loads(r["metadata"] or "{}")
+    if on:
+        md["constraint"] = {"scope": rec.get("scope", []) or [],
+                            "expires_at": rec.get("expires_at", "") or "",
+                            "note": rec.get("note", "") or "", "since": rec.get("at")}
+    else:
+        md.pop("constraint", None)
+    db.execute("UPDATE memory_item SET metadata=?, updated=? WHERE id=?",
+               (json.dumps(md), rec.get("at") or now_iso(), rec["id"]))
+
+
+def cmd_constraint(args):
+    if args.list:
+        db = connect(args.db)
+        try:
+            rows = _constraint_rows(db)
+            items = []
+            for r in rows:
+                c = _md_of(r).get("constraint") or {}
+                stale, tag = constraint_status(c)
+                items.append({"id": short(r["id"]), "stale": stale,
+                              "expires_at": c.get("expires_at", ""), "scope": c.get("scope", []),
+                              "note": c.get("note", ""),
+                              "text": " ".join(_body(r["content"]).split())[:160]})
+        finally:
+            db.close()
+        if args.json:
+            print(json.dumps(items, ensure_ascii=False))
+        elif not items:
+            print("(no constraints)")
+        else:
+            for it in items:
+                print(f"{it['id']} {'STALE' if it['stale'] else 'active'}"
+                      + (f" until {it['expires_at'][:10]}" if it["expires_at"] else "")
+                      + (f" scope={'; '.join(it['scope'])}" if it["scope"] else "")
+                      + f" | {it['text']}")
+        return 0
+    if not args.id:
+        print("ERROR: give an id (or --list)", file=sys.stderr)
+        return 2
+    db = connect(args.db)
+    at = getattr(args, "force_at", None) or now_iso()
+    try:
+        r = db.execute("SELECT * FROM memory_item WHERE id=?", (args.id,)).fetchone()
+        if not r:
+            print(f"ERROR: no entry {args.id}", file=sys.stderr)
+            return 2
+        if args.clear:
+            if not is_constraint(r):
+                print(f"{short(args.id)} is not a constraint")
+                return 0
+            _constraint_apply(db, {"id": args.id, "at": at}, on=False)
+            db.commit()
+            rec = {"op": "unconstraint", "id": args.id, "at": at}
+            disp = f"unconstraint {short(args.id)}"
+        else:
+            if r["superseded_by"]:
+                print(f"ERROR: {short(args.id)} was superseded by "
+                      f"{short(r['superseded_by'])}; mark that one", file=sys.stderr)
+                return 2
+            try:
+                exp = _parse_expiry(args.expires) if args.expires is not None else None
+            except ValueError as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 2
+            old = _md_of(r).get("constraint") or {}
+            scope = list(dict.fromkeys((old.get("scope") or []) + (args.scope or []))) \
+                if not args.replace_scope else (args.scope or [])
+            rec = {"op": "constraint", "id": args.id, "scope": scope,
+                   "expires_at": old.get("expires_at", "") if exp is None else exp,
+                   "note": args.note if args.note is not None else old.get("note", ""),
+                   "at": at}
+            restored = 0
+            if r["status"] == "rejected":
+                restored = restore(db, args.id, at)  # a rule worth holding is worth keeping
+            _constraint_apply(db, rec)
+            db.commit()
+            if restored:
+                log_md(args.db, {"op": "restore", "id": args.id, "at": at},
+                       f"restore {short(args.id)}")
+            disp = (f"constraint {short(args.id)} scope={'; '.join(scope) or '-'}"
+                    + (f" until {rec['expires_at']}" if rec["expires_at"] else ""))
+    finally:
+        db.close()
+    log_md(args.db, rec, disp)
+    if not args.clear and args.pin:
+        _pin_set(args.db, args.id, True, why="constraint")
+    print(("cleared " if args.clear else "") + disp)
+    return 0
+
+
+# ---- query log
+
+def query_log_path(db_path, explicit_only=False):
+    v = os.environ.get("MEMORYKIT_QUERY_LOG", "")
+    if v.lower() in ("0", "off", "no", "false", "none"):
+        return ""
+    if v:
+        return v
+    if explicit_only:
+        return ""
+    return os.path.join(os.path.dirname(os.path.abspath(db_path)), "query-log.jsonl")
+
+
+def _qlog(db_path, cmd, query, ids, explicit_only=False):
+    if _REPLAYING or not (query or "").strip():
+        return
+    p = query_log_path(db_path, explicit_only)
+    if not p:
+        return
+    rec = {"at": now_iso(), "cmd": cmd, "query": query, "ids": [short(i) for i in ids]}
+    for k in ("constraints", "entities"):
+        if _LAST_RECALL.get(k):
+            rec[k] = _LAST_RECALL[k]
+    try:
+        if os.path.exists(p) and os.path.getsize(p) > QUERY_LOG_MAX:
+            os.replace(p, p + ".1")
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as e:  # never cost the caller its recall
+        print(f"memorykit: query log {p} not written: {e}", file=sys.stderr)
+
+
+def cmd_query_log(args):
+    p = query_log_path(args.db)
+    if not p or not os.path.exists(p):
+        print("(no query log)" + (f" at {p}" if p else " (MEMORYKIT_QUERY_LOG is off)"))
+        return 1
+    out = []
+    with open(p, encoding="utf-8") as fh:
+        for ln in fh:
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                continue
+            if args.grep and args.grep.lower() not in rec.get("query", "").lower():
+                continue
+            if args.id and not any(i.startswith(args.id[:SHORT_ID] if SHORT_ID else args.id)
+                                   for i in rec.get("ids", []) + rec.get("constraints", [])):
+                continue
+            out.append(rec)
+    out = out[-args.tail:] if args.tail else out
+    for rec in out:
+        if args.json:
+            print(json.dumps(rec, ensure_ascii=False))
+        else:
+            print(f"{rec.get('at', '')[:19]} {rec.get('cmd')} {rec.get('query')!r} -> "
+                  f"{' '.join(rec.get('ids', [])) or '(none)'}"
+                  + (f" constraints={' '.join(rec['constraints'])}" if rec.get("constraints") else "")
+                  + (f" entities={'; '.join(rec['entities'])}" if rec.get("entities") else ""))
+    return 0 if out else 1
+
+
 def search_rows(db, query, limit, source="", readonly=False):
     """Hybrid retrieval, live rows only.
 
@@ -934,14 +1475,34 @@ def search_rows(db, query, limit, source="", readonly=False):
         sims = [len(qs & set(d)) / len(qs) if qs else 0.0 for d in docs]
         rel = lex
     now = datetime.datetime.now(datetime.timezone.utc)
+    # 6.6: entity expansion. Rows naming an entity the query names get a
+    # bonus; rows naming only a LINKED entity join at a damped relevance.
+    reg = entity_registry(db, readonly)
+    ehit = entity_match(reg, query) if reg else {}
+    direct = [p for k, h in ehit.items() if h == 0 for p in _ent_phrases(reg, k)]
+    linked = [p for k, h in ehit.items() if h > 0 for p in _ent_phrases(reg, k)]
+    top = max(rel) if rel and max(rel) > 0 else 1.0
+    _LAST_RECALL["entities"] = [reg[k]["name"] for k, h in sorted(
+        ehit.items(), key=lambda x: (x[1], x[0]))]
     scored = []
     for r, rv, lx, sm in zip(rows, rel, lex, sims):
+        ent = 0
+        if ehit:
+            bw = _padded(_ent_words(_body(r["content"])))
+            if any(f" {p} " in bw for p in direct):
+                ent = 2
+            elif any(f" {p} " in bw for p in linked):
+                ent = 1
         # Filter on the raw signals, never on the normalized one: min-max puts
         # the weakest candidate at 0, which would make it unreachable in a
         # small store. A small raw-similarity term keeps it ordered.
-        if lx <= 0 and sm <= 0:
+        if lx <= 0 and sm <= 0 and not ent:
             continue
         rv = rv + 1e-3 * max(sm, 0.0)
+        if ent == 2:
+            rv += ENTITY_DIRECT * top
+        elif ent == 1:
+            rv = max(rv, ENTITY_LINKED * top)
         try:
             accessed = datetime.datetime.fromisoformat(r["last_accessed_at"])
             age_days = max(0.0, (now - accessed).total_seconds() / 86400)
@@ -949,6 +1510,22 @@ def search_rows(db, query, limit, source="", readonly=False):
             age_days = 0.0
         recency = 1.0 / (1.0 + age_days / 30.0)
         score = rv * (0.8 + 0.2 * r["salience"] / 10.0) * (0.9 + 0.1 * recency)
+        # 6.6: rules outrank chatter about the same topic. A constraint is
+        # boosted only when it is actually relevant (a lexical hit, a real
+        # cosine, or an entity match), never on a stray low cosine.
+        body = None
+        if is_constraint(r):
+            if lx > 0 or sm >= CONSTRAINT_MIN_COS or ent:
+                score *= CONSTRAINT_BOOST
+        elif r["type"] == "rule":
+            score *= RULE_TILT
+        else:
+            body = _body(r["content"])
+            if CHATTER_RE.search(body):
+                score *= CHATTER_TILT
+            elif _md_of(r).get("provenance") == "user-said" and (
+                    STANDING_RE.search(body) or DECISION_RE.search(body)):
+                score *= STANDING_TILT
         scored.append((r, score, sm))
     scored.sort(key=lambda x: x[1], reverse=True)
     return scored[:limit]
@@ -1001,28 +1578,44 @@ def search_lines(db, query, limit, chars=SNIPPET_CHARS, budget=0, source="",
                  verbose=False, skip_ids=()):
     """Ranked hits as terse lines within an approximate token budget
     (4 chars a token). Bumps access stats for what it shows."""
+    _LAST_RECALL.clear()
     hits = search_rows(db, query, limit + len(skip_ids), source)
     hits = expand_hits(db, hits, limit + len(skip_ids), source=source)  # 6.5
+    # 6.6: constraints whose scope the query overlaps go first, tagged, and
+    # are shown even when the budget is tight (at most CONSTRAINT_MAX).
+    cons = [] if source else [c for c in constraint_rows(db, query)
+                              if c[0]["id"] not in skip_ids][:max(0, CONSTRAINT_MAX)]
+    tags = {c[0]["id"]: (c[3], c[4]) for c in cons}
+    if cons:
+        hits = [(c[0], float("inf"), 1.0, "") for c in cons] + \
+            [h for h in hits if h[0]["id"] not in tags]
+        _LAST_RECALL["constraints"] = [short(c[0]["id"]) for c in cons]
     qv = embed_texts([query[:4000]]) if hits else None
     qv = qv[0] if qv else None
     used, lines, ids, seen = 0, [], [], set()
     for r, score, sim, via in hits:
         if r["id"] in skip_ids or len(lines) >= limit:
             continue
-        snip = snippet(r["content"], query, chars, qv)
-        if snip in seen:
+        # a constraint's window is picked around the query AND its matched scope
+        snip = snippet(r["content"], query + (" " + tags[r["id"]][1] if r["id"] in tags else ""),
+                       chars, qv)
+        if snip in seen and r["id"] not in tags:
             continue  # identical text already shown: pay for it once
         seen.add(snip)
+        tag = ""
+        if r["id"] in tags:
+            tag = f"{tags[r['id']][0][:-1]}; scope: {tags[r['id']][1]}] "
         if verbose:
             line = (f"- id={r['id']} type={r['type']} sal={r['salience']} "
-                    f"conf={r['confidence']} score={score:.3f}"
-                    + (f" via={via}" if via else "") + f"\n  {snip}")
+                    f"conf={r['confidence']} "
+                    + ("constraint" if r["id"] in tags else f"score={score:.3f}")
+                    + (f" via={via}" if via else "") + f"\n  {tag}{snip}")
         else:
             src = _source_of(r)
             hop = f" (via {via[:6]})" if via else ""
-            line = f"{short(r['id'])} {r['type']}{'@' + src if src else ''}{hop} {snip}"
+            line = f"{short(r['id'])} {r['type']}{'@' + src if src else ''}{hop} {tag}{snip}"
         cost = len(line) // 4 + 1
-        if budget and lines and used + cost > budget:
+        if budget and lines and used + cost > budget and r["id"] not in tags:
             break
         lines.append(line)
         ids.append(r["id"])
@@ -1041,10 +1634,11 @@ def search_lines(db, query, limit, chars=SNIPPET_CHARS, budget=0, source="",
 
 def cmd_search(args):
     db = connect(args.db)
-    lines, _ = search_lines(db, args.query, args.limit, args.chars,
-                            getattr(args, "budget", 0) or 0,
-                            getattr(args, "source", ""), args.verbose)
+    lines, ids = search_lines(db, args.query, args.limit, args.chars,
+                              getattr(args, "budget", 0) or 0,
+                              getattr(args, "source", ""), args.verbose)
     db.close()
+    _qlog(args.db, "search", args.query, ids)  # 6.6
     print("\n".join(lines) if lines else "(no matches)")
 
 
@@ -1077,6 +1671,25 @@ def cmd_supersede(args):
         "UPDATE memory_item SET pinned=1 WHERE id=? AND pinned=0", (args.new,)).rowcount
     db.commit()
     db.close()
+    oc = db_c = None
+    try:
+        db_c = connect(args.db)
+        orow = db_c.execute("SELECT metadata FROM memory_item WHERE id=?", (args.old,)).fetchone()
+        oc = _md_of(orow).get("constraint") if orow else None
+        if oc and not is_constraint(db_c.execute(
+                "SELECT metadata FROM memory_item WHERE id=?", (args.new,)).fetchone()):
+            crec = {"op": "constraint", "id": args.new, "scope": oc.get("scope", []),
+                    "expires_at": oc.get("expires_at", ""), "note": oc.get("note", ""),
+                    "at": at, "why": f"carried from {args.old}"}
+            _constraint_apply(db_c, crec)
+            db_c.commit()
+        else:
+            oc = None
+    finally:
+        if db_c:
+            db_c.close()
+    if oc:  # 6.6: the correction inherits the constraint
+        log_md(args.db, crec, f"constraint {short(args.new)} (carried from {short(args.old)})")
     if carried:  # v6: the correction inherits the pin
         log_md(args.db, {"op": "pin", "id": args.new, "at": at, "why": f"carried from {args.old}"},
                f"pin {short(args.new)} (carried from {short(args.old)})")
@@ -2497,9 +3110,10 @@ def _pre_turn_search(db_path, query, budget, prefer_source, limit, chars):
         l1, i1 = search_lines(db, query, 2, chars, budget * 2 // 5, prefer_source)
         lines, ids = l1, i1
     used = sum(len(x) // 4 + 1 for x in lines)
-    l2, _ = search_lines(db, query, max(0, limit - len(lines)), chars,
-                         max(1, budget - used), "", skip_ids=tuple(ids))
+    l2, i2 = search_lines(db, query, max(0, limit - len(lines)), chars,
+                          max(1, budget - used), "", skip_ids=tuple(ids))
     db.close()
+    _qlog(db_path, "pre-turn", query, list(ids) + list(i2))  # 6.6
     return "\n".join(lines + l2)
 
 
@@ -2828,6 +3442,22 @@ def cmd_health(args):
                         + (f" (+{len(tids) - 20} more)" if len(tids) > 20 else "") + ". "
                         if tids else "")
                      + "Look with `tail`, then `tail --ack`")
+    # 6.6: entities and constraints; a stale constraint is a note, never a problem
+    hdb = connect(args.db)
+    try:
+        report["entities"] = len(entity_registry(hdb))
+        crows = _constraint_rows(hdb)
+        stale = [r for r in crows if constraint_status(_md_of(r).get("constraint"))[0]]
+        report["constraints"] = {"active": len(crows) - len(stale), "stale": len(stale)}
+        for r in stale:
+            notes.append(f"constraint {short(r['id'])} is past its expiry "
+                         f"({(_md_of(r).get('constraint') or {}).get('expires_at', '')[:10]}); "
+                         "recall still shows it as STALE. Confirm with the user, then "
+                         "`constraint --clear ID` or re-mark with a new --expires")
+    except sqlite3.Error as e:
+        notes.append(f"entities/constraints not read: {e}")
+    finally:
+        hdb.close()
     for p, a in report["attached"].items():
         if a.get("warn"):
             notes.append(f"attach: {a['warn']} memorykit markers in {p}; its block is "
@@ -2969,8 +3599,8 @@ def _sleep(args):
         if limit and distilled + reused >= limit:
             break  # bounded: the rest waits for the next turn's upkeep
         md = json.loads(t["metadata"] or "{}")
-        if is_pinned(t):
-            continue  # v6: a pinned turn stays itself; never distilled or wiped
+        if is_held(t):
+            continue  # v6: a pinned turn (6.6: or a constraint) stays itself
         if (t["salience"] < args.min_salience and not md.get("protected")
                 and md.get("hits", 0) < SLEEP_MIN_HITS):
             skipped += 1
@@ -3273,6 +3903,23 @@ def cmd_reindex(args):
                     db.commit()
                 except (KeyError, ValueError, sqlite3.Error) as e:
                     print(f"replay: skipped doc_version {rec.get('id')} at {f}:{n + 1}: {e}",
+                          file=sys.stderr)
+                db.close()
+            elif op == "entity":  # 6.6
+                db = connect(args.db)
+                try:
+                    _entity_apply(db, rec)
+                    db.commit()
+                except (KeyError, ValueError) as e:
+                    print(f"replay: skipped entity at {f}:{n + 1}: {e}", file=sys.stderr)
+                db.close()
+            elif op in ("constraint", "unconstraint"):  # 6.6
+                db = connect(args.db)
+                try:
+                    _constraint_apply(db, rec, on=(op == "constraint"))
+                    db.commit()
+                except (KeyError, ValueError) as e:
+                    print(f"replay: skipped {op} {rec.get('id')} at {f}:{n + 1}: {e}",
                           file=sys.stderr)
                 db.close()
             elif op in REPORT_OPS:
@@ -3671,6 +4318,9 @@ def merge(db, keep, drops, at):
             raise ValueError("cannot merge an entry into itself")
         if db.execute("SELECT 1 FROM memory_item WHERE id=? AND pinned=1", (d,)).fetchone():
             raise ValueError(f"{short(d)} is pinned; unpin it or keep it instead")
+        if is_constraint(db.execute("SELECT metadata FROM memory_item WHERE id=?",
+                                    (d,)).fetchone()):
+            raise ValueError(f"{short(d)} is a constraint; clear it or keep it instead")
         dmd = json.loads(db.execute("SELECT metadata FROM memory_item WHERE id=?",
                                     (d,)).fetchone()["metadata"] or "{}")
         merged.append({"id": d, "source": dmd.get("source", ""),
@@ -3812,7 +4462,7 @@ def cmd_quarantine(args):
         if not r or r["status"] == "rejected":
             continue
         md = json.loads(r["metadata"] or "{}")
-        if (hop and is_exempt(r, md)) or is_pinned(r):
+        if (hop and is_exempt(r, md)) or is_held(r):
             held.append((eid, hop, pred))
         else:
             plan.append((eid, hop, pred))
@@ -5452,11 +6102,21 @@ def _brief_db(db_path, query, chars, limit):
                 db, [(r, s, 1.0) for r, s in keep], limit)][:max(1, limit)]
         except sqlite3.OperationalError:
             pass
+        # 6.6: overlapping constraints first, tagged (read-only lookup)
+        cons = constraint_rows(db, query, readonly=True)[:max(0, CONSTRAINT_MAX)]
+        ctag = {c[0]["id"]: c[3] for c in cons}
+        if cons:
+            keep = [(c[0], float("inf")) for c in cons] + \
+                [(r, s) for r, s in keep if r["id"] not in ctag]
+            keep = keep[:max(1, limit, len(cons))]
         cache = {}
-        fit = _fit_brief((((lambda r=r: _ref_for(r, cache)), r["content"], (r, sc))
+        fit = _fit_brief((((lambda r=r: _ref_for(r, cache)),
+                           (ctag[r["id"]] + " " + _body(r["content"])) if r["id"] in ctag
+                           else r["content"], (r, sc))
                           for r, sc in keep), query, chars)
         hits = [{"ref": ref, "text": snip, "id": short(x[0]["id"]),
-                 "score": round(x[1], 4), "line": ln}
+                 "score": round(x[1], 4) if x[1] != float("inf") else "constraint",
+                 "line": ln}
                 for ln, ref, snip, x in fit]
         c = None
         if not hits:
@@ -5551,6 +6211,7 @@ def cmd_brief(args):
         hits, c = _brief_db(args.db, args.query, args.chars, args.limit)
         nfiles = None
         corpus = "db"
+        _qlog(args.db, "brief", args.query, [h["id"] for h in hits], explicit_only=True)
     rc = 0 if hits else 1
     msg = "" if hits else "no hits: " + query_presence(args.query, c, ranked=False)
     if getattr(args, "json", False):
@@ -5820,7 +6481,7 @@ def restatement(new, old, score, mode):
     if _col(new, "project") != _col(old, "project") or \
             _col(new, "project") in _NO_SUPERSEDE_LANES:
         return None
-    if is_pinned(new) or is_pinned(old) or new["type"] != old["type"]:
+    if is_held(new) or is_held(old) or new["type"] != old["type"]:
         return None
     mn, mo = _md_of(new), _md_of(old)
     if mo.get("protected") or mn.get("provenance") != mo.get("provenance"):
@@ -6686,6 +7347,43 @@ def main():
     p.add_argument("--json", action="store_true", help="6.2.2: {query, corpus, exit, hits, ...}")
     p.set_defaults(fn=cmd_brief)
 
+    p = sub.add_parser("entity", help="6.6: names, aliases and links (employer -> address "
+                                      "-> site -> parent); recall expands across links")
+    p.add_argument("action", choices=["add", "link", "unlink", "unalias", "rm", "list",
+                                      "show", "expand"])
+    p.add_argument("names", nargs="*", help="add/rm/show/unalias: NAME; link/unlink: A B")
+    p.add_argument("--alias", action="append", help="another name for it (repeatable)")
+    p.add_argument("--link", action="append", help="link to this entity, created if new "
+                                                   "(repeatable)")
+    p.add_argument("--kind", default="", help="free label: employer, place, site, company...")
+    p.add_argument("--note", default="")
+    p.add_argument("--query", default="", help="expand: the text to match")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_entity)
+
+    p = sub.add_parser("constraint", help="6.6: mark a row as a standing user rule: held "
+                                          "like a pin, ranked above chatter, surfaced first "
+                                          "when a query overlaps its scope")
+    p.add_argument("id", nargs="?", default="")
+    p.add_argument("--scope", action="append", help="an entity name or a plain phrase "
+                                                    "(repeatable; added to any existing scope)")
+    p.add_argument("--replace-scope", action="store_true", help="replace the scope instead")
+    p.add_argument("--expires", default=None, help="YYYY-MM-DD (end of that day, local) or an "
+                   "ISO datetime; past it the rule shows as STALE, never dropped; '' clears")
+    p.add_argument("--note", default=None)
+    p.add_argument("--pin", action="store_true", help="also pin it (the attach block shows it)")
+    p.add_argument("--clear", action="store_true", help="end the constraint (the row stays)")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_constraint)
+
+    p = sub.add_parser("query-log", help="6.6: read the recall query log (search / pre-turn)")
+    p.add_argument("--tail", type=int, default=20, help="last N matching entries (0 = all)")
+    p.add_argument("--grep", default="", help="only queries containing this text")
+    p.add_argument("--id", default="", help="only queries that returned this id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_query_log)
+
     p = sub.add_parser("version")
     p.set_defaults(fn=lambda a: print(VERSION) or 0)
 
@@ -6712,7 +7410,7 @@ def main():
 
 STRICT_READ_CMDS = ("brief", "coverage")
 READ_ONLY_CMDS = ("get", "health", "bench", "doctor", "version", "correlate",
-                  "doc-restore", "doc-list")
+                  "doc-restore", "doc-list", "query-log")
 SHORT_ID = int(os.environ.get("MEMORYKIT_SHORT_ID", "10"))
 
 

@@ -26,6 +26,41 @@ Vectors are optional; without them it runs on BM25 keyword search.
                  memory.db (SQLite, WAL)   memory-log/*.md (source of truth)
 ```
 
+## Rules that win (6.6)
+
+A standing rule ("skip jobs on that campus until they decide") has to show
+up when it matters, even when the new item never uses the rule's words.
+Three pieces do that:
+
+```sh
+# 1. names and how they connect
+memorykit entity add "Larkfield Plant campus" --alias "Larkfield campus" --kind site
+memorykit entity add "B&W Works" --alias "Brindle Works" --link "4400 Quarry Rd" \
+                                 --link "Larkfield Plant campus"
+memorykit entity add "Orvane" --link "Larkfield Plant campus"
+memorykit entity expand --query "B & W Works opening"   # hop 0 B&W Works, hop 1 campus...
+
+# 2. mark the user's rule (an existing row) as a constraint
+memorykit constraint 4eafaae4bb --scope "Larkfield Plant campus" --expires 2026-12-15 \
+                                --note "until Orvane decides"
+memorykit constraint --list
+
+# 3. recall now leads with it
+memorykit search --query "Brindle Works Production Operator"
+# 4eafaae4bb fact@user [constraint until 2026-12-15; scope: Larkfield Plant campus] ...
+```
+
+- A constraint is shown first by `search`, `pre-turn`/`hook pre` and `brief`
+  whenever the query overlaps its scope, an entity linked to it, or an
+  entity its text names. It is held like a pin and carried by `supersede`.
+- Past `--expires` it is still shown, tagged STALE, so the agent confirms it
+  with the user; `constraint ID --clear` ends it.
+- Even unmarked, a user's standing rule tilts above notices about the same
+  thing (rules x1.3, the user's own "skip ... / take it off the list" x1.15,
+  chatter x0.9).
+- Every `search` / `pre-turn` query lands in `query-log.jsonl` beside the DB
+  with the ids it returned; `memorykit query-log --grep TEXT` traces a miss.
+
 ## Zero-mount recall (6.2)
 
 The one hook every host can make, with nothing attached, installed or mounted:
@@ -338,6 +373,9 @@ running it twice is harmless. Then delete any cron or end-of-day call to
 
 | Command | What it does |
 |---|---|
+| `entity` | 6.6: names with aliases and links (`add`, `link`, `unlink`, `unalias`, `rm`, `list`, `show`, `expand --query`); recall expands a query to rows naming linked entities. |
+| `constraint` | 6.6: mark a row as a standing rule (`--scope`, `--expires`, `--note`, `--pin`; `--clear`, `--list`): held like a pin, surfaced first when a query overlaps its scope, STALE past expiry (never dropped). |
+| `query-log` | 6.6: read `query-log.jsonl` (every search / pre-turn query with the ids it returned): `--tail`, `--grep`, `--id`, `--json`. |
 | `brief` | 6.2: strictly read-only recall in one call, no attach/install: ≤ `--chars` (400) of ranked source lines with `file:line` (or `source/session#id`) refs; exit 1 + a one-line absent-vs-unranked hint. The universal zero-mount hook. 6.2.2: `brief PATHS` reads files/dirs with no store (BM25, `path:line`, nothing written; exit 2 for a missing path or PATHS with `--db`); `--json`. |
 | `coverage` | 6.2: read-only report of what a corpus (files, dirs, or the DB) cannot answer: files, bytes, units (6.2.2: `N units (1 per file)` over paths, `N stored rows` over the DB), proper nouns, quoted lines, dates, speakers, `thin:` gaps; `--query X` says if X is in the corpus at all and exits 0 present / 1 absent / 2 no DB (6.2.1); `--json` (adds `query.present`, `query.status`). Also printed once on stderr before a corpus's first index. |
 | `hook pre`, `hook post` | 6.5: the one host-hook entrypoint (message / output on stdin, `--format text\|claude\|json`); recall for the tail of the prompt, stable attach, deferred capture. Always exits 0. See "Hooking it in". |
